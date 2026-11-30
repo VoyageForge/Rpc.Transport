@@ -24,8 +24,6 @@ namespace VoyageForge.Rpc.Transport.Samples.BidirectionalSession.Server
                 // Login 的响应尚未发出；在同一条 TCP 连接上反向通知客户端。
                 await Session.Remote<INotificationApi>().WelcomeAsync("欢迎 " + user, ct).ConfigureAwait(false);
             }
-           
-            
         }
 
         [RpcMethod]

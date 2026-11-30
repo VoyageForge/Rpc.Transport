@@ -33,6 +33,10 @@ namespace VoyageForge.Rpc.Transport
 
         internal sealed partial class SessionBinding
         {
+            /// <summary>
+            /// 本代次所有等待中的出站调用，键为 CallId。
+            /// 响应帧、取消帧和断线通知都通过它找到对应的等待项。
+            /// </summary>
             private readonly ConcurrentDictionary<long, IPendingCall> _pending =
                 new ConcurrentDictionary<long, IPendingCall>();
 
@@ -42,6 +46,8 @@ namespace VoyageForge.Rpc.Transport
             {
                 if (methodId == 0) throw new ArgumentOutOfRangeException(nameof(methodId));
                 ct.ThrowIfCancellationRequested();
+
+                // 先登记等待项再写请求，避免响应比等待项先到而丢失。
                 var completion = new PendingCall<TResult>(methodId, callId);
                 if (!_pending.TryAdd(callId, completion)) throw new InvalidOperationException("Duplicate CallId.");
                 try
@@ -50,6 +56,7 @@ namespace VoyageForge.Rpc.Transport
                     await _transport.SendAsync(CmdOp.RpcRequest, body, ct,
                         RpcWire.RequestPrefix(methodId, callId)).ConfigureAwait(false);
 
+                    // 本地取消时：通知对端停止执行，并让等待项以取消结束。
                     using (ct.Register(() =>
                            {
                                // 本地取消等待的同时通知对端取消正在执行的同一个 CallId。
@@ -64,6 +71,7 @@ namespace VoyageForge.Rpc.Transport
                 }
                 finally
                 {
+                    // 无论成功、失败还是取消，等待项都必须移除，避免字典泄漏。
                     _pending.TryRemove(callId, out _);
                 }
             }
@@ -108,6 +116,13 @@ namespace VoyageForge.Rpc.Transport
                 }
             }
 
+            /// <summary>
+            /// 发送一个空正文的心跳帧（Ping/Pong）。
+            /// 心跳不需要前缀，正文为空；失败由调用方决定是否关闭连接。
+            /// </summary>
+            /// <param name="connection">本代次的物理连接。</param>
+            /// <param name="op">Ping 或 Pong。</param>
+            /// <param name="ct">写锁等待使用的取消令牌。</param>
             private static Task SendHeartbeatAsync(ConnectionBase connection, CmdOp op, CancellationToken ct = default) =>
                 connection.SendAsync(op, Array.Empty<byte>(), ct);
 

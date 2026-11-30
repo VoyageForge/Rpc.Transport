@@ -10,9 +10,16 @@ namespace VoyageForge.Rpc.Transport.Tcp
     /// <summary>持有一个 TCP socket。负责拆帧、串行写帧和断开通知，每次重连都创建新的实例。</summary>
     public sealed class TcpConnection : ConnectionBase
     {
+        /// <summary>底层套接字；关闭时由 CloseTransport 释放。</summary>
         private readonly TcpClient client;
+
+        /// <summary>套接字对应的网络流；拨号完成后才创建，收包与写包都依赖它。</summary>
         private NetworkStream stream;
+
+        /// <summary>当前分帧器；握手阶段限制较严，会话绑定后会切换到业务帧上限。</summary>
         private TcpFrameProtocol protocol;
+
+        /// <summary>写锁：保证多条并发调用不会交错写入半帧。</summary>
         private readonly SemaphoreSlim writer = new SemaphoreSlim(1, 1);
 
         /// <summary>接管一个已经连接的 socket。注册回调后调用 StartReceiving 开始收包。</summary>
@@ -31,6 +38,8 @@ namespace VoyageForge.Rpc.Transport.Tcp
             protocol = handshakeProtocol;
         }
 
+        /// <summary>主动拨号到服务端并完成流初始化；成功后即可发送握手帧。</summary>
+        /// <param name="address">服务端地址。</param>
         internal async Task ConnectAsync(IPEndPoint address)
         {
             await client.ConnectAsync(address.Address, address.Port).ConfigureAwait(false);
@@ -44,6 +53,10 @@ namespace VoyageForge.Rpc.Transport.Tcp
         /// <summary>每条连接启动一次读循环，每次回调交付一个完整包。</summary>
         protected override void StartReceiveCore() => _ = Task.Run(ReadLoopAsync);
 
+        /// <summary>
+        /// 读循环：按顺序读帧并交给消费者，直到对端正常关闭或发生任何异常。
+        /// 无论退出原因如何，最后都会关闭连接，让等待中的调用与心跳结束。
+        /// </summary>
         private async Task ReadLoopAsync()
         {
             try

@@ -13,7 +13,7 @@ Unity 2022.3 的双向 TCP RPC 包。每条活跃连接在两端各绑定一个 
 | `session.Local<UserController>()` | 本端。用注册工厂取得 Controller 并绑定当前连接。 |
 | `session.Remote<IAccountApi>()` | 对端。调用代理的方法时发送请求。 |
 
-Session 用 `[RpcApi]` 声明出站契约，用 `[RpcControllerBinding]` 选择入站 Controller。托管客户端向端点传入 `() => ClientSession.Create()` 工厂，端点在握手完成时绑定连接。两端按协议名、方法名、业务参数类型及顺序匹配，返回类型也须一致。每次调用的取消令牌可通过取消帧通知对端。
+Session 用 `[RpcApi]` 声明出站契约，用 `[RpcControllerBinding]` 选择入站 Controller。托管客户端向端点传入 `() => ClientSession.Create()` 工厂，端点在握手完成时绑定连接。MethodId v3 由协议名、方法名、有序业务参数类型和方法声明的完整返回类型计算。例如，`Task<string>` 使用规范名 `global::System.Threading.Tasks.Task<string>`，无结果的 `Task` 使用 `global::System.Threading.Tasks.Task`。升级后应同时重新编译并部署两端，旧版生成的 MethodId 无法命中新路由。每次调用的取消令牌可通过取消帧通知对端。
 
 登录状态由业务代码写入当前 Session 的 `Blackboard`，后续 Controller 从同一连接读取。字典支持并发访问，字典中对象的线程安全由业务代码负责。
 
@@ -25,16 +25,15 @@ Session 用 `[RpcApi]` 声明出站契约，用 `[RpcControllerBinding]` 选择�
 
 ## Unity 场景中的 TCP 生命周期
 
-在场景根对象上挂载具体的管理器。首次接入时，管理器根据客户端请求的 `SessionKind` 创建服务端 Session；返回 `null` 会拒绝该请求。
+在场景根对象上挂载管理器。每次创建服务端时调用一次 `ConfigureSessions`。工厂表属于当前服务端，Kind 区分大小写。重复注册会抛出异常，首次接入时请求未知 Kind 会被拒绝。
 
 ```csharp
 public sealed class GameNetworkManager : RpcNetworkManager
 {
-    protected override Session CreateSession(string sessionKind) => sessionKind switch
+    protected override void ConfigureSessions(RpcServer server)
     {
-        "game" => ServerSession.Create(),
-        _ => null
-    };
+        server.RegisterSession("game", () => ServerSession.Create());
+    }
 }
 ```
 
@@ -54,11 +53,23 @@ client.Start(address, session =>
         profile => Debug.Log(profile), error => Debug.LogException(error)));
 ```
 
-`RpcNetworkManager.Update` 派发连接事件和完成回调。每次操作可以提供失败回调，省略时走端点的 `Error` 事件。Session 的入站 Controller 使用原有的异步分发。`Stop()` 关闭监听、握手和全部会话，保留事件订阅及已注册的工厂，允许再次 `Start`。`Dispose()` 永久释放端点。组件禁用、销毁、退出播放、退出应用或编辑器脚本重载时，组件同步停止监听，关闭连接中和已连接的 socket，丢弃尚未派发的回调。再次启用后可创建新端点。直接构造 `TcpServer` 时，通过 `RegisterSession("game", () => ServerSession.Create())` 注册工厂。直接构造的服务端和客户端由调用者驱动 `Poll()` 并负责 `Dispose()`。
+`RpcNetworkManager.Update` 派发连接事件和完成回调。每次操作可以提供失败回调，省略时走端点的 `Error` 事件。TCP 在后台接入连接，握手与任务完成后将事件投递给宿主。`Stop()` 关闭监听、握手和全部会话，保留事件订阅及已注册的工厂，允许再次 `Start`。`Dispose()` 永久释放端点。组件禁用、销毁、退出播放、退出应用或编辑器脚本重载时，组件同步停止监听，关闭连接中和已连接的 socket，丢弃尚未派发的回调。再次启用后可创建新端点。直接构造 `TcpServer` 时，通过 `RegisterSession("game", () => ServerSession.Create())` 注册工厂。直接构造的服务端和客户端由调用者驱动 `Poll()` 并负责 `Dispose()`。
+
+### 指定入站 RPC 的执行线程
+
+| 接收端标记 | Controller 方法在哪里启动 |
+|---|---|
+| `[RpcController(RunOnMainThread = true)]` | 全部 RPC 方法进入 Unity 主线程队列，方法上显式写 `false` 也遵循 Controller 设置。 |
+| 普通 Controller 上的 `[RpcMethod(RunOnMainThread = true)]` | 仅此方法进入主线程队列。 |
+| 两处均未启用 | 直接在接收线程启动。 |
+
+生成器在编译期确定策略。TCP 收齐请求后按 MethodId 找到强类型分发函数，在后台用 MemoryPack 解码参数。标记的方法将解码后的参数随调用一起入队，由管理器的 `Update` 创建 Controller 并启动调用。Inspector 的 **Max Dispatch Per Frame** 指定每帧最多交付多少项，默认 32，连接事件与 RPC 共用此预算。队列已有 1024 项时，新入队的业务请求收到执行失败响应。
+
+需要主线程路由的 Session 通过管理器创建端点。该标记只作用于入站网络请求。`session.Local<T>()` 在调用者所在线程直接执行。异步方法使用 `ConfigureAwait(false)` 后，其后续代码可能运行在线程池。
 
 ## 单条 TCP 连接
 
-连接持有者通过 `ConnectionBase` 收发完整字节包。`TcpConnection` 接管已连接的 socket，负责拆包、串行写入和释放。接收事件只携带包，断开事件只携带原因，每条连接只通知一次。回调在接收或关闭线程执行，Unity 端点的业务事件由 Poll 派发。
+连接持有者通过 `ConnectionBase` 收发完整字节包。`TcpConnection` 接管已连接的 socket，负责拆包、串行写入和释放。接收事件只携带包，断开事件只携带原因，每条连接只通知一次。回调在接收或关闭线程执行，Unity 托管端点的业务事件由管理器的队列派发。
 
 ```csharp
 using var connection = new TcpConnection(connectedSocket);
@@ -72,19 +83,19 @@ await connection.SendAsync(packetToSend);
 
 ## 断线恢复
 
-`server.Sessions` 包含已交付和恢复窗口内的会话。每个客户端实例连接一个目标。首次握手签发凭据，恢复时校验凭据和类型并接回原会话。恢复过程不会再次调用管理器的 `CreateSession`。
+`server.Sessions` 包含已交付和恢复窗口内的会话。首次握手按 Kind 调用工厂并签发凭据；恢复时校验凭据与类型，接回原会话并跳过工厂调用。
 
 - `Connected` 交付新会话。意外断线或心跳超时时触发 `Suspended`，在途调用结束，挂起期间的新调用返回连接错误。业务请求不会自动重发。
 - 主动连接端尝试恢复，失败后从 250 毫秒退避到最多 4 秒。握手成功后触发 `Resumed`。每次绑定有独立的流、心跳、请求取消源和写锁。
-- 默认保留 30 秒，可通过 `retentionMilliseconds` 配置。失效凭据返回 `RESUME_REJECTED`；挂起超时返回 `RESUME_EXPIRED`。永久结束由 `Closed` 和 `Disconnected` 报告。端点在轮询时移除记录。释放端点会立即清理握手中的套接字、挂起会话、定时器和重试。
+- 默认保留 30 秒，可通过 `retentionMilliseconds` 配置。失效凭据返回 `RESUME_REJECTED`；挂起超时返回 `RESUME_EXPIRED`。永久结束由 `Closed` 和 `Disconnected` 报告。端点交付关闭事件时移除记录。释放端点会立即清理握手中的套接字、挂起会话、定时器和重试。
 - `Session.Suspend()` 可用于演练临时断线。`Dispose()` 永久释放本端；对端收到 TCP 关闭后按自己的保留窗口回收。示例面板可依次点击「登录」「模拟断线」「查询用户」验证状态保留。
 
 ### 从哪里读代码
 
 - **客户端**：`Start(ip, port, key)` 在 TCP 连上后发送 SessionOpen。空 key 申请新会话；传入此前的 `session.ReconnectKey` 可接回服务端会话。自动重连沿用原客户端对象；换一个客户端端点时会创建新的本地对象。[客户端代码](Runtime/Scripts/Tcp/RpcClient.cs)
 - **收帧**：`TcpConnection` 收齐一帧后，`SessionBinding.DispatchAsync` 在同一个 `switch` 分发 SessionOpen、会话应答、Ping/Pong 和业务帧。建立会话前也能响应 Ping；业务帧需要已绑定的 Session。[操作码分发](Runtime/Scripts/Session/Session.Receive.cs)
-- **服务端**：SessionOpen 分支选中 `HandleSessionOpen`，在轮询线程创建或恢复会话并回复 SessionReady。客户端收到确认后才交付可用的 Session。[服务端代码](Runtime/Scripts/Session/RpcServer.cs)
-- **socket 释放**：端点在 `WaitForSocket` 中跟踪连接或握手中的 socket，超时、失败或端点退出时负责关闭。绑定后由 TcpConnection 串行读写并通知 SessionBinding 清理该代请求。服务端握手确认期间，端点还保留未交付的新 Session，确认失败时一并释放。[端点轮询与释放](Runtime/Scripts/Session/RpcPeer.cs)
+- **服务端**：SessionOpen 分支选中 `HandleSessionOpen`，在宿主线程创建或恢复会话并回复 SessionReady。客户端收到确认后才交付可用的 Session。[服务端代码](Runtime/Scripts/Session/RpcServer.cs)
+- **socket 释放**：端点在 `WaitForSocket` 中跟踪连接或握手中的 socket，超时、失败或端点退出时负责关闭。绑定后由 TcpConnection 串行读写并通知 SessionBinding 清理该代请求。服务端握手确认期间，端点还保留未交付的新 Session，确认失败时一并释放。[端点事件与释放](Runtime/Scripts/Session/RpcPeer.cs)
 - **请求编号**：`Session.InvokeAsync` 给出站请求分配 CallId。当前 SessionBinding 负责等待它的响应。断线恢复后 Session 继续编号，旧绑定的等待项随断线结束。[Session](Runtime/Scripts/Session/Session.cs) · [请求发送](Runtime/Scripts/Session/Session.Send.cs)
 
 恢复凭据允许持有者接回原会话。现有 TCP 传输是明文，请在可信网络或加密隧道中使用；凭据仅存于内存，服务端重启后失效。
@@ -93,6 +104,6 @@ await connection.SendAsync(packetToSend);
 
 每个已连接的 Session 单独记录上一次收到完整帧的单调时钟时间。默认连续 15 秒未收包时主动发送一个空正文 Ping；对端收到后回复空正文 Pong。探测期间收到任何完整的合法帧均视为连接活跃。两端可同时发起探测。
 
-探测窗口默认为 10 秒，从 Ping 开始排队写入时计时。窗口结束时仍未收到帧，或写 Ping 超时，Session 会关闭套接字。普通会话以 `HEARTBEAT_TIMEOUT` 结束，可恢复会话进入挂起状态。业务会话可覆写 `HeartbeatIdleMilliseconds` 和 `HeartbeatTimeoutMilliseconds`，在 Attach 时读取配置。计时独立于 Unity 的 Update 和 timeScale；事件仍在端点下一次 Poll 时派发。释放 Session 会同时取消心跳等待。
+探测窗口默认为 10 秒，从 Ping 开始排队写入时计时。窗口结束时仍未收到帧，或写 Ping 超时，Session 会关闭套接字。普通会话以 `HEARTBEAT_TIMEOUT` 结束，可恢复会话进入挂起状态。业务会话可覆写 `HeartbeatIdleMilliseconds` 和 `HeartbeatTimeoutMilliseconds`，在 Attach 时读取配置。计时独立于 Unity 的 Update 和 timeScale；关闭事件随后在宿主线程派发。释放 Session 会同时取消心跳等待。
 
 有关固定帧头、操作码和待实现的 Channel、广播模式，见 [TCP 帧协议 v4](Documentation/README.md)。

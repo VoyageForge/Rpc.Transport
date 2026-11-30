@@ -6,11 +6,14 @@ namespace VoyageForge.Rpc.Transport.Tests
     {
         public int Created { get; private set; }
 
-        protected override Session CreateSession(string kind)
+        protected override void ConfigureSessions(RpcServer server)
         {
-            if (kind != "game") return null;
-            Created++;
-            return new TestSession();
+            server.RegisterSession("routing", () => RoutingServerSession.Create());
+            server.RegisterSession("game", () =>
+            {
+                Created++;
+                return new TestSession();
+            });
         }
 
         private sealed class TestSession : Session { public TestSession() : base(null) { } }

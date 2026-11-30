@@ -23,6 +23,7 @@ namespace VoyageForge.Rpc.Transport.Tcp
         /// <summary>帧起始魔数 0xAA55。</summary>
         public const ushort Magic = 0xAA55;
 
+        /// <summary>本分帧器允许的最大负载长度；握手阶段与会话阶段可以使用不同上限。</summary>
         private readonly int _maxFrameBytes;
 
         /// <summary>创建分帧器。</summary>

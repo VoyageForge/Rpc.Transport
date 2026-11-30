@@ -11,18 +11,45 @@ namespace VoyageForge.Rpc.Transport
     /// <summary>可接管消息连接的双向 RPC Session。网络路由只使用 MethodId，业务 Payload 使用 MemoryPack。</summary>
     public abstract partial class Session : IDisposable
     {
+        /// <summary>
+        /// 会话连接状态变化的内部通知。
+        /// 端点（RpcPeer 等宿主）用它在主线程更新事件、清理握手记录；
+        /// 注册于端点构造期间，永久结束时会被清空。
+        /// </summary>
+        internal event Action StateChanged;
+
+        /// <summary>
+        /// 主线程调度入口，由宿主（Unity 端点）在创建端点时注入。
+        /// 标记为 RunOnMainThread 的入站方法通过它把 Controller 调用切回主线程；
+        /// 纯服务器场景不需要 UI 时留空，此时绑定会拒绝主线程方法。
+        /// </summary>
+        internal Func<Func<Task<byte[]>>, CancellationToken, Task<byte[]>> DispatchOnMainThread { get; set; }
+
         /// <summary>默认允许的单帧最大负载长度：1 MiB。</summary>
         public const int DefaultMaxFrameBytes = 1024 * 1024;
 
+        /// <summary>本会话接收帧的长度上限，构造时固定并交给分帧层使用。</summary>
         internal int MaxFrameBytes { get; }
+
+        /// <summary>本会话的方法路由与 Controller 工厂，构造时 Seal，之后只读。</summary>
         private readonly RpcControllerRegistry _registry;
 
+        /// <summary>保护会话绑定、恢复定时器和释放状态的锁；所有终态切换都在锁内完成。</summary>
         private readonly object _connectionGate = new object();
 
+        /// <summary>当前代次的连接绑定；断线后置空，恢复成功后替换为新绑定。</summary>
         private SessionBinding _connection;
+
+        /// <summary>可恢复会话的回收定时器；非 null 表示当前处于挂起窗口。</summary>
         private Timer _expiry;
+
+        /// <summary>恢复窗口的截止时间（单调时钟时间戳），绑定新连接时校验是否过期。</summary>
         private long _expiresAt;
+
+        /// <summary>恢复窗口长度（毫秒）；0 表示该会话不支持恢复。</summary>
         private int _retentionMs;
+
+        /// <summary>会话是否已永久结束；结束后不能再绑定连接或发送请求。</summary>
         private bool _disposed;
 
         private readonly TaskCompletionSource<string> _closed =
@@ -31,6 +58,7 @@ namespace VoyageForge.Rpc.Transport
         /// <summary>逻辑会话永久结束时返回原因。可恢复会话的临时断线由端点的 Suspended 事件通知。</summary>
         public Task<string> Closed => _closed.Task;
 
+        /// <summary>本端 Session 子类声明的远端契约代理，类型 → 代理实例，构造时登记一次。</summary>
         private readonly System.Collections.Generic.Dictionary<Type, object> _remoteApis =
             new System.Collections.Generic.Dictionary<Type, object>();
 
@@ -99,6 +127,15 @@ namespace VoyageForge.Rpc.Transport
         /// <summary>接管一条消息连接，启动 RPC 收发与心跳。</summary>
         public void Attach(ConnectionBase connection) => Bind(connection, 0, false);
 
+        /// <summary>
+        /// 把一条物理连接绑定到本会话并启动收发。
+        /// 校验：会话未释放、没有既有连接、恢复状态与本次意图一致、恢复未过期、
+        /// 需要主线程的会话必须有主线程调度入口、心跳配置合法。
+        /// </summary>
+        /// <param name="client">已连接的物理连接。</param>
+        /// <param name="retentionMs">恢复窗口长度；0 表示断线即结束。</param>
+        /// <param name="resume">本次绑定是否用于恢复既有会话。</param>
+        /// <param name="start">是否立即启动读循环与心跳；服务端握手确认前传 false。</param>
         internal void Bind(ConnectionBase client, int retentionMs, bool resume, bool start = true)
         {
             if (client == null) throw new ArgumentNullException(nameof(client));
@@ -112,6 +149,9 @@ namespace VoyageForge.Rpc.Transport
                     Terminate("RESUME_EXPIRED");
                     throw new InvalidOperationException("会话恢复窗口已结束。");
                 }
+
+                if (_registry.RequiresMainThread && DispatchOnMainThread == null)
+                    throw new InvalidOperationException("主线程 RPC 需要通过 RpcNetworkManager 创建端点。");
 
                 int idle = HeartbeatIdleMilliseconds;
                 int timeout = HeartbeatTimeoutMilliseconds;
@@ -151,6 +191,8 @@ namespace VoyageForge.Rpc.Transport
         }
 
         /// <summary>回收旧连接。只有当前代次可以挂起会话；已排队的旧定时器不能终止新连接。</summary>
+        /// <param name="connection">刚断开的绑定，若不是当前代次则忽略。</param>
+        /// <param name="reason">断开原因，作为会话结束时的原因文本。</param>
         private void Lost(SessionBinding connection, string reason)
         {
             lock (_connectionGate)
@@ -178,6 +220,7 @@ namespace VoyageForge.Rpc.Transport
                     timer.Change(_retentionMs, Timeout.Infinite);
                 }
             }
+            StateChanged?.Invoke();
         }
 
         /// <summary>永久释放会话与恢复定时器。主动释放后不能再接入新套接字。</summary>
@@ -197,10 +240,13 @@ namespace VoyageForge.Rpc.Transport
                 _connection = null;
             }
 
+            // 先关闭物理连接（取消在途读写），再清理业务状态并唤醒 Closed 等待者。
             connection?.Close(reason);
             // 外部可能仍持有旧代理；永久结束后解除可恢复会话对业务状态的引用。
             if (_retentionMs > 0) Blackboard.Clear();
             _closed.TrySetResult(reason);
+            StateChanged?.Invoke();
+            StateChanged = null;
         }
     }
 }

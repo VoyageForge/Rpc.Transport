@@ -8,10 +8,9 @@ namespace VoyageForge.Rpc.Transport.Samples.BidirectionalSession
     {
         
         
-        protected override Session CreateSession(string sessionKind) => sessionKind switch
+        protected override void ConfigureSessions(RpcServer server)
         {
-            "game" => ServerSession.Create(),
-            _ => null
-        };
+            server.RegisterSession("game", () => ServerSession.Create());
+        }
     }
 }

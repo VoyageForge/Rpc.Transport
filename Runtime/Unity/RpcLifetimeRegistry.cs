@@ -7,52 +7,44 @@ namespace VoyageForge.Rpc.Transport.Unity
     /// <summary>持有单例创建的端点，宿主关闭时统一释放。</summary>
     internal sealed class RpcLifetimeRegistry
     {
-        private readonly List<Action> polls = new List<Action>();
+        /// <summary>由本宿主创建、仍需在关闭时释放的端点集合。</summary>
         private readonly List<IDisposable> endpoints = new List<IDisposable>();
+
+        /// <summary>宿主正在关闭；此时拒绝登记新端点，避免关闭过程中再创建连接。</summary>
         private bool stopping;
 
         /// <summary>登记宿主负责驱动的端点。</summary>
-        public void Register(IDisposable endpoint, Action poll)
+        public void Register(IDisposable endpoint)
         {
             if (stopping) throw new InvalidOperationException("TCP lifetime is inactive.");
             endpoints.Add(endpoint);
-            polls.Add(poll);
         }
 
-        /// <summary>端点主动释放时同步移除轮询。</summary>
-        public void Unregister(IDisposable endpoint)
-        {
-            int index = endpoints.IndexOf(endpoint);
-            if (index < 0) return;
-            endpoints.RemoveAt(index);
-            polls.RemoveAt(index);
-        }
+        /// <summary>端点主动释放时从宿主中移除。</summary>
+        public void Unregister(IDisposable endpoint) => endpoints.Remove(endpoint);
 
-        /// <summary>在主线程轮询已注册的端点，网络完成回调可直接操作场景和 UI。</summary>
-        internal void Poll()
-        {
-            // 事件处理器可能释放端点，删除后要重新检查当前位置，避免跳过被移到这里的端点。
-            for (int i = 0; i < polls.Count;)
-            {
-                var poll = polls[i];
-                try { poll(); }
-                catch (Exception error) { Debug.LogException(error); }
-                if (i < polls.Count && polls[i] == poll) i++;
-            }
-        }
-
+        /// <summary>组件重新启用时允许继续登记端点。</summary>
         internal void Enable() => stopping = false;
 
+        /// <summary>
+        /// 关闭阶段：先置为 stopping 拒绝新登记，再取出快照逐个释放。
+        /// 单个端点释放失败只记录日志，不影响其它端点。
+        /// </summary>
         internal void Shutdown()
         {
             stopping = true;
             var owned = endpoints.ToArray();
             endpoints.Clear();
-            polls.Clear();
             foreach (var endpoint in owned)
             {
-                try { endpoint.Dispose(); }
-                catch (Exception error) { Debug.LogException(error); }
+                try
+                {
+                    endpoint.Dispose();
+                }
+                catch (Exception error)
+                {
+                    Debug.LogException(error);
+                }
             }
         }
     }

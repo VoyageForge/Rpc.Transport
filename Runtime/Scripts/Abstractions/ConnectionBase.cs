@@ -7,11 +7,19 @@ namespace VoyageForge.Rpc.Transport
     /// <summary>一条有序消息连接。每次发送一个完整的非空包，接收方获得同样的字节。</summary>
     public abstract class ConnectionBase : IDisposable
     {
+        /// <summary>当前接收方安装的顺序消费者；握手与业务阶段会被替换，旧会话不再收到包。</summary>
         private Func<ReadOnlyMemory<byte>, Task> consumer;
+
+        /// <summary>接收循环是否已经启动；保证每条物理连接只启动一次。</summary>
         private int started;
+
+        /// <summary>连接是否已关闭；关闭后拒绝再次启动接收或发送。</summary>
         private int closed;
+
+        /// <summary>连接生命周期源；关闭时取消，用于让挂起的读写与心跳立即退出。</summary>
         private readonly CancellationTokenSource lifetime = new CancellationTokenSource();
 
+        /// <summary>初始化连接并暴露生命周期令牌；此时尚未开始接收。</summary>
         protected ConnectionBase()
         {
             Lifetime = lifetime.Token;
@@ -23,7 +31,10 @@ namespace VoyageForge.Rpc.Transport
         /// <summary>物理连接永久结束时触发一次。回调运行于传输或关闭线程。</summary>
         public event Action<string> Disconnected;
 
+        /// <summary>连接是否已经关闭；关闭是单向的，之后不能再恢复。</summary>
         public bool IsClosed => Volatile.Read(ref closed) != 0;
+
+        /// <summary>连接生命周期令牌；关闭时取消，读写与心跳都应以它为准。</summary>
         protected internal CancellationToken Lifetime { get; }
 
         /// <summary>订阅事件后启动接收。握手、恢复和业务阶段共用一次启动。</summary>
@@ -56,8 +67,14 @@ namespace VoyageForge.Rpc.Transport
         /// <summary>释放底层连接并唤醒挂起的读写，每条物理连接只调用一次。</summary>
         protected abstract void CloseTransport();
 
+        /// <summary>主动释放连接；与对端断开使用同一套关闭流程。</summary>
         public void Dispose() => Close("CONNECTION_CLOSED");
 
+        /// <summary>
+        /// 关闭连接：先关闭底层传输唤醒挂起的读写，再取消生命周期令牌，
+        /// 最后清空事件订阅并只通知一次断开原因。重复调用是幂等的。
+        /// </summary>
+        /// <param name="reason">断开原因，传给 Disconnected 订阅方。</param>
         protected internal void Close(string reason)
         {
             if (Interlocked.Exchange(ref closed, 1) != 0) return;

@@ -9,12 +9,24 @@ namespace VoyageForge.Rpc.Transport
     /// </summary>
     public sealed class RpcControllerRegistry
     {
+        /// <summary>按 Controller 类型保存创建工厂的本地执行器；每个注册表一个，跨会话不共享实例。</summary>
         public VoyageForge.Rpc.Executor.LocalExecutor Controllers { get; } =
             new VoyageForge.Rpc.Executor.LocalExecutor();
 
+        /// <summary>MethodId → 方法描述的路由表；注册阶段写入，Seal 后只读。</summary>
         private readonly Dictionary<ulong, RpcMethodDescriptor> _methods = new Dictionary<ulong, RpcMethodDescriptor>();
+
+        /// <summary>保护路由表与 Seal 状态的锁，允许注册期并发调用。</summary>
         private readonly object _gate = new object();
+
+        /// <summary>是否已经封存；封存后新增方法会抛异常。</summary>
         private bool _sealed;
+
+        /// <summary>
+        /// 本注册表是否包含需要在主线程执行的方法。
+        /// 会话绑定时据此要求宿主提供主线程调度入口，避免入站请求落到非主线程。
+        /// </summary>
+        internal bool RequiresMainThread { get; private set; }
 
         /// <summary>当前已注册的方法数量。</summary>
         public int Count
@@ -43,7 +55,7 @@ namespace VoyageForge.Rpc.Transport
             if (string.IsNullOrWhiteSpace(descriptor.ControllerName))
                 throw new ArgumentException("ControllerName 不能为空。");
             if (string.IsNullOrWhiteSpace(descriptor.MethodName)) throw new ArgumentException("MethodName 不能为空。");
-            if (descriptor.Handler == null) throw new ArgumentException("Handler 不能为空。", nameof(descriptor));
+            if (!descriptor.RunOnMainThread && descriptor.Handler == null) throw new ArgumentException("Handler 不能为空。", nameof(descriptor));
 
             lock (_gate)
             {
@@ -57,6 +69,8 @@ namespace VoyageForge.Rpc.Transport
                 }
 
                 _methods.Add(descriptor.MethodId, descriptor);
+                // 只要有一个方法要求主线程，整个注册表就要求宿主提供调度入口。
+                RequiresMainThread |= descriptor.RunOnMainThread;
             }
         }
 

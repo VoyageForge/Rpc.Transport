@@ -9,15 +9,23 @@ namespace VoyageForge.Rpc.Transport
     {
         internal sealed partial class SessionBinding
         {
+            /// <summary>
+            /// 保护入站调用取消表的锁。
+            /// 取消帧与 Controller 执行可能来自不同线程，登记/移除都必须串行。
+            /// </summary>
             private readonly object _activeCallsGate = new object();
 
+            /// <summary>
+            /// 正在执行的入站请求：CallId → 本次执行的取消源。
+            /// 同一 CallId 可能对应多个执行（客户端可能重发），因此值是列表。
+            /// </summary>
             private readonly
                 System.Collections.Generic.Dictionary<long, System.Collections.Generic.List<CancellationTokenSource>>
                 _activeCalls =
                     new System.Collections.Generic.Dictionary<long,
                         System.Collections.Generic.List<CancellationTokenSource>>();
 
-            /// <summary>握手应答交给 Poll。当前包的处理等到会话激活或连接释放才结束，下一包始终由同一个读循环接收。</summary>
+            /// <summary>握手应答交给宿主事件队列。当前包的处理等到会话激活或连接释放才结束，下一包始终由同一个读循环接收。</summary>
             internal static Task<RpcWire.Frame> ReceiveHandshakeAsync(ConnectionBase transport, Task activation,
                 bool expectOpen)
             {
@@ -45,6 +53,11 @@ namespace VoyageForge.Rpc.Transport
             }
 
             /// <summary>握手与会话共用操作码分发，TCP 只负责交付完整的消息包。</summary>
+            /// <param name="source">收到消息的物理连接。</param>
+            /// <param name="packet">完整消息包：操作码 + 正文。</param>
+            /// <param name="connection">已激活的绑定；握手阶段为 null。</param>
+            /// <param name="onOpen">握手阶段接收 SessionOpen 的回调。</param>
+            /// <param name="onReply">握手阶段接收会话应答（Ready/Rejected/Busy）的回调。</param>
             private static async Task DispatchAsync(ConnectionBase source, ReadOnlyMemory<byte> packet,
                 SessionBinding connection, Func<RpcWire.Frame, Task> onOpen, Func<RpcWire.Frame, Task> onReply)
             {
@@ -60,7 +73,7 @@ namespace VoyageForge.Rpc.Transport
                     case CmdOp.Pong:
                         break;
                     case CmdOp.SessionOpen when onOpen != null:
-                        // 服务端选择 Session 的操作在 Poll 线程执行，确认完成后才交付 socket。
+                        // 服务端选择 Session 的操作在宿主线程执行，确认完成后才交付 socket。
                         await onOpen(new RpcWire.Frame(op, payload.ToArray())).ConfigureAwait(false);
                         break;
                     case CmdOp.SessionReady when onReply != null:
@@ -86,10 +99,12 @@ namespace VoyageForge.Rpc.Transport
             /// <summary>从响应前缀读取 CallId，取出等待项并按该调用声明的返回类型解码。</summary>
             private void HandleResponse(ReadOnlyMemory<byte> payload)
             {
+                // 响应前缀固定 9 字节：CallId(8) + 状态(1)，不足说明对端实现或版本不一致。
                 if (payload.Length < 9) throw new InvalidDataException("Incomplete response prefix.");
 
                 long id = System.Buffers.Binary.BinaryPrimitives.ReadInt64BigEndian(payload.Span);
 
+                // 找不到等待项说明调用已被取消或等待方已离开，直接丢弃这条迟到响应。
                 if (_pending.TryRemove(id, out var pending))
                     pending.Complete(payload);
             }
@@ -111,7 +126,19 @@ namespace VoyageForge.Rpc.Transport
                     }
                     else
                     {
-                        body = await descriptor.Handler(_owner, request, requestLifetime.Token).ConfigureAwait(false);
+                        var ct = requestLifetime.Token;
+                        if (descriptor.RunOnMainThread)
+                        {
+                            // 标记为主线程的方法：后台只负责解码参数，真正的 Controller 调用
+                            // 交给宿主（RpcNetworkManager）在主线程执行，避免直接碰 Unity API。
+                            var invoke = descriptor.PrepareMainThreadCall(_owner, request, ct);
+                            body = await _owner.DispatchOnMainThread(invoke, ct).ConfigureAwait(false);
+                        }
+                        else
+                        {
+                            // 普通方法直接在当前接收线程执行，不阻塞读循环（await 期间下一包可继续派发）。
+                            body = await descriptor.Handler(_owner, request, ct).ConfigureAwait(false);
+                        }
                         success = true;
                     }
                 }

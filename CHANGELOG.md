@@ -1,5 +1,12 @@
 # Changelog
 
+## 未发布
+
+- MethodId v3 将方法声明的完整返回类型纳入签名。运行时手动计算编号须提供返回类型，通信两端须使用新生成器重新编译。
+- TCP 在后台接受连接，Unity 管理器按帧预算交付网络事件与标记为 `RunOnMainThread` 的入站调用。
+
+- 使用 `ConfigureSessions(RpcServer server)` 为每个服务端注册 Kind 和工厂，统一独立与托管端点的会话分发。
+
 ## 0.5.0
 
 - TCP 监听和拨号分别使用 TcpServer 和 RpcClient<TSession>，生命周期入口为 Start、Stop 和 Dispose。

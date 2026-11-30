@@ -1,56 +1,102 @@
 using System;
 using System.Collections.Generic;
-using System.Diagnostics;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace VoyageForge.Rpc.Transport
 {
-    /// <summary>统一在轮询线程派发事件，跟踪并释放握手中的连接。</summary>
+    /// <summary>统一在宿主线程派发事件，跟踪并释放握手中的连接。</summary>
     public abstract class RpcPeer<TSession> : IDisposable where TSession : Session
     {
-        private protected readonly HashSet<IDisposable> pendingSockets = new HashSet<IDisposable>();
-        private protected readonly List<TSession> sessions = new List<TSession>();
-        private readonly Queue<Func<bool>> pending = new Queue<Func<bool>>();
+        /// <summary>由 Unity 端点注入的主线程调度入口；纯服务器端点留空，事件改由 Poll 交付。</summary>
+        internal Func<Func<Task<byte[]>>, CancellationToken, Task<byte[]>> DispatchOnMainThread { get; set; }
 
+        /// <summary>握手期间尚未交付的套接字；端点停止或握手超时时统一释放。</summary>
+        private protected readonly HashSet<IDisposable> pendingSockets = new HashSet<IDisposable>();
+
+        /// <summary>端点已交付的全部逻辑会话；场景切换或停止时逐个释放。</summary>
+        private protected readonly List<TSession> sessions = new List<TSession>();
+
+        // 独立端点由调用方交付事件；Unity 宿主直接提供共享主线程队列。
+        private readonly Queue<Action> ready = new Queue<Action>();
+
+        /// <summary>宿主提供的事件投递入口；为 null 时事件进入 <see cref="ready"/> 等待 Poll 消费。</summary>
+        internal Action<Action> PostToHost { get; set; }
+
+        /// <summary>本次运行期间的生命周期令牌；Stop 会取消它，使旧运行的事件与任务失效。</summary>
+        private CancellationTokenSource runLifetime = new CancellationTokenSource();
+
+        /// <summary>当前运行期间的取消令牌，供派生端点切分“本次启动”的有效范围。</summary>
+        protected CancellationToken RunToken => runLifetime.Token;
+
+        /// <summary>端点是否已永久释放；释放后拒绝启动新操作。</summary>
         private protected bool disposed;
+
+        /// <summary>防止 Poll 重入的标记。</summary>
         private bool polling;
+
+        /// <summary>
+        /// 启动代次计数。每次 Stop 自增，异步握手完成后比对它，
+        /// 以判断期间端点是否已重启或释放，避免把旧连接绑定到新运行上。
+        /// </summary>
         protected long Generation { get; private set; }
-        // 仅创建此端点的宿主订阅，主动释放时移出轮询集合。
+
+        // 仅创建此端点的宿主订阅，主动释放时移出宿主的端点集合。
         internal event Action<IDisposable> Released;
 
         /// <summary>入站或出站连接绑定到 Session 后触发，出站连接随后执行自己的完成回调。</summary>
         public event Action<TSession> Connected;
 
-        /// <summary>轮询发现 Session 已关闭时触发一次，同时给出关闭原因。释放整个端点会丢弃待派发事件。</summary>
+        /// <summary>收到 Session 关闭通知时触发一次，同时给出关闭原因。释放整个端点会丢弃待派发事件。</summary>
         public event Action<TSession, string> Disconnected;
 
         /// <summary>接收连接失败或操作未指定失败回调时，向订阅方报告异常。</summary>
         public event Action<Exception> Error;
 
+        /// <summary>可恢复会话断线进入保留窗口时触发，业务可据此提示“连接中断”。</summary>
         public event Action<TSession> Suspended;
+
+        /// <summary>可恢复会话通过握手接回原会话时触发，业务可据此恢复界面状态。</summary>
         public event Action<TSession> Resumed;
+
+        /// <summary>通知订阅方“会话已建立”，由派生端点在握手确认后调用。</summary>
         protected void NotifyConnected(TSession session) => Connected?.Invoke(session);
+
+        /// <summary>通知订阅方“会话转入挂起”，由派生端点在断线后调用。</summary>
         protected void NotifySuspended(TSession session) => Suspended?.Invoke(session);
+
+        /// <summary>通知订阅方“会话已恢复”，由派生端点在恢复握手确认后调用。</summary>
         protected void NotifyResumed(TSession session) => Resumed?.Invoke(session);
+
+        /// <summary>把异常交给 Error 订阅方；没有订阅者时静默丢弃。</summary>
         protected void ReportError(Exception error) => Error?.Invoke(error);
-        protected virtual void AcceptPendingConnections() { }
-        protected abstract void PollRecovery(TSession session);
+
+        /// <summary>派生端点处理会话转入挂起：记录状态并可能通知业务。</summary>
+        /// <param name="session">刚挂起的会话。</param>
+        protected abstract void HandleSuspension(TSession session);
+
+        /// <summary>派生端点在会话永久结束后清理自身的会话索引。</summary>
+        /// <param name="session">已结束的会话。</param>
         protected abstract void Forget(TSession session);
+
+        /// <summary>派生端点停止监听或停止拨号逻辑；由 <see cref="StopRun"/> 调用。</summary>
         protected abstract void StopCore();
+
+        /// <summary>本端点交付的会话恢复窗口长度（毫秒），构造时固定。</summary>
         protected readonly int retentionMs;
+
+        /// <summary>创建端点并固定恢复窗口。</summary>
+        /// <param name="retentionMilliseconds">会话断线后的保留时长，必须为正数。</param>
         protected RpcPeer(int retentionMilliseconds)
         {
             if (retentionMilliseconds <= 0) throw new ArgumentOutOfRangeException(nameof(retentionMilliseconds));
             retentionMs = retentionMilliseconds;
         }
-        protected static long After(int ms) => Stopwatch.GetTimestamp() + (long)(ms * (Stopwatch.Frequency / 1000.0));
-
-        /// <summary>端点在 Poll 中交付已完成的网络操作。交付前负责 socket 的超时、异常和退出清理。</summary>
+        /// <summary>端点在宿主线程交付已完成的网络操作。交付前负责 socket 的超时、异常和退出清理。</summary>
         private protected void WaitForSocket(IDisposable socket, Task work, Action success, Action<Exception> failure, int timeoutMs = 5000)
         {
-            long deadline = timeoutMs == System.Threading.Timeout.Infinite ? long.MaxValue : After(timeoutMs);
             pendingSockets.Add(socket);
-            EnqueueCompletion(work, deadline, () =>
+            EnqueueCompletion(work, timeoutMs, () =>
             {
                 pendingSockets.Remove(socket);
                 success();
@@ -62,7 +108,7 @@ namespace VoyageForge.Rpc.Transport
             });
         }
 
-        /// <summary>登记强类型调用结果。任务完成后，由轮询线程派发一次成功或失败回调。</summary>
+        /// <summary>登记强类型调用结果。任务完成后，由宿主线程派发一次成功或失败回调。</summary>
         public void OnResult<TResult>(Task<TResult> call, Action<TResult> completed, Action<Exception> failed = null)
         {
             if (completed == null) throw new ArgumentNullException(nameof(completed));
@@ -79,39 +125,70 @@ namespace VoyageForge.Rpc.Transport
             EnsureActive();
             if (call == null || completed == null)
                 throw new ArgumentNullException(call == null ? nameof(call) : nameof(completed));
-            EnqueueCompletion(call, long.MaxValue, completed, error => (failed ?? Error)?.Invoke(error));
+            EnqueueCompletion(call, Timeout.Infinite, completed, error => (failed ?? Error)?.Invoke(error));
         }
 
-        /// <summary>轮询线程统一处理任务完成、失败和截止时间，每项操作只交付一次。</summary>
-        private void EnqueueCompletion(Task call, long deadline, Action completed, Action<Exception> failed)
+        /// <summary>任务完成或握手超时后投递一次回调。停止端点时取消尚未交付的操作。</summary>
+        private async void EnqueueCompletion(Task call, int timeoutMs, Action completed, Action<Exception> failed)
         {
-            Observe(call);
-            pending.Enqueue(() =>
+            var token = RunToken;
+            // 即使超时或停止先发生，也要观察稍后才失败的网络任务。
+            _ = call.ContinueWith(t => { _ = t.Exception; }, CancellationToken.None,
+                TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            using var wake = CancellationTokenSource.CreateLinkedTokenSource(token);
+            var timeout = Task.Delay(timeoutMs, wake.Token);
+            var finished = await Task.WhenAny(call, timeout).ConfigureAwait(false);
+            wake.Cancel();
+            if (token.IsCancellationRequested) return;
+            try
             {
-                if (!call.IsCompleted && (deadline == long.MaxValue || Stopwatch.GetTimestamp() < deadline)) return false;
-                try
-                {
-                    if (!call.IsCompleted) throw new TimeoutException("会话握手超时。");
-                    call.GetAwaiter().GetResult();
-                }
-                catch (Exception error)
-                {
-                    failed(error);
-                    return true;
-                }
-
-                completed();
-                return true;
-            });
+                if (finished != call) throw new TimeoutException("会话握手超时。");
+                call.GetAwaiter().GetResult();
+            }
+            catch (Exception error)
+            {
+                PostEvent(() => failed(error), token);
+                return;
+            }
+            PostEvent(completed, token);
         }
 
-        // 端点销毁后会丢弃回调，仍需观察后台任务的异常。
-        private static void Observe(Task task) =>
-            task.ContinueWith(t => { _ = t.Exception; }, System.Threading.CancellationToken.None,
-                TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
-                TaskScheduler.Default);
+        /// <summary>只将就绪事件投递到所属宿主，旧运行期间的事件在 Stop 后自动失效。</summary>
+        protected void PostEvent(Action deliver, CancellationToken token)
+        {
+            if (token.IsCancellationRequested) return;
+            void DeliverIfActive()
+            {
+                if (!token.IsCancellationRequested) deliver();
+            }
+            if (PostToHost != null) PostToHost(DeliverIfActive);
+            else lock (ready)
+            {
+                if (!token.IsCancellationRequested) ready.Enqueue(DeliverIfActive);
+            }
+        }
 
-        /// <summary>接受新连接、派发操作回调并报告关闭的会话。请由同一线程调用，回调内不可重入 Poll。</summary>
+        /// <summary>订阅已发布会话的状态变化，挂起或关闭时唤醒宿主。</summary>
+        protected void TrackSession(TSession session)
+        {
+            var token = RunToken;
+            sessions.Add(session);
+            void Changed() => PostEvent(() =>
+            {
+                if (session.Closed.IsCompleted)
+                {
+                    if (!sessions.Remove(session)) return;
+                    session.StateChanged -= Changed;
+                    Forget(session);
+                    Disconnected?.Invoke(session, session.Closed.Result);
+                }
+                else if (session.IsSuspended) HandleSuspension(session);
+            }, token);
+            session.StateChanged += Changed;
+            if (session.IsSuspended || session.Closed.IsCompleted) Changed();
+        }
+
+        /// <summary>独立端点在调用线程交付已就绪的事件，Unity 管理器直接消费自己的队列。</summary>
         public void Poll()
         {
             EnsureActive();
@@ -119,34 +196,20 @@ namespace VoyageForge.Rpc.Transport
             polling = true;
             try
             {
-                long run = Generation;
-                AcceptPendingConnections();
-
-                // 只检查本轮开始时已有的回调，回调中新登记的操作留到下一轮。
-                int count = pending.Count;
-                while (Generation == run && count-- > 0)
+                int count;
+                lock (ready) count = ready.Count;
+                while (count-- > 0)
                 {
-                    var deliver = pending.Dequeue();
-                    if (!deliver() && Generation == run) pending.Enqueue(deliver);
-                }
-
-                for (int i = sessions.Count - 1; Generation == run && i >= 0; i--)
-                {
-                    var session = sessions[i];
-                    if (!session.Closed.IsCompleted)
+                    Action deliver;
+                    lock (ready)
                     {
-                        PollRecovery(session);
-                        continue;
+                        if (ready.Count == 0) break;
+                        deliver = ready.Dequeue();
                     }
-                    Forget(session);
-                    sessions.RemoveAt(i);
-                    Disconnected?.Invoke(session, session.Closed.Result);
+                    deliver();
                 }
             }
-            finally
-            {
-                polling = false;
-            }
+            finally { polling = false; }
         }
 
         /// <summary>同步停止监听，关闭握手中的套接字及所有会话，并丢弃待执行的回调。可重复调用。</summary>
@@ -158,12 +221,15 @@ namespace VoyageForge.Rpc.Transport
         private void StopRun()
         {
             Generation++;
+            runLifetime.Cancel();
+            runLifetime.Dispose();
+            if (!disposed) runLifetime = new CancellationTokenSource();
             StopCore();
             foreach (var socket in pendingSockets) socket.Dispose();
             foreach (var session in sessions) session.Dispose();
             pendingSockets.Clear();
             sessions.Clear();
-            pending.Clear();
+            lock (ready) ready.Clear();
         }
 
         /// <summary>永久释放端点，解除宿主和事件订阅。释放后不能再次启动。</summary>

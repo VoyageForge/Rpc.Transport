@@ -9,17 +9,21 @@ namespace VoyageForge.Rpc.Transport
     /// <summary>按类型创建会话，管理恢复凭据及服务端持有的逻辑会话。</summary>
     public abstract class RpcServer : RpcPeer<Session>
     {
-        private readonly Func<string, Session> createByKind;
-        private readonly Dictionary<string, Func<Session>> factories = new();
+        /// <summary>会话类型 → 创建工厂；首次接入时调用，恢复时不再调用。</summary>
+        private readonly Dictionary<string, Func<Session>> factories = new(StringComparer.Ordinal);
+
+        /// <summary>恢复凭据（Base64）→ 会话记录；客户端携带凭据时据此找回旧会话。</summary>
         private readonly Dictionary<string, SavedSession> tickets = new();
+
+        /// <summary>会话 → 服务端记录；会话结束或恢复窗口失效时移除。</summary>
         private readonly Dictionary<Session, SavedSession> saved = new();
+
         // 握手确认写完前由服务端持有候选会话，退出时也能找到并释放它。
         private readonly HashSet<Session> unpublishedSessions = new();
-        /// <summary>已发布的会话，包含恢复窗口内挂起的会话。由轮询线程访问。</summary>
+        /// <summary>已发布的会话，包含恢复窗口内挂起的会话。由宿主线程访问。</summary>
         public IReadOnlyList<Session> Sessions { get; }
-        protected RpcServer(int retentionMilliseconds, Func<string, Session> createSession = null) : base(retentionMilliseconds)
+        protected RpcServer(int retentionMilliseconds) : base(retentionMilliseconds)
         {
-            createByKind = createSession;
             Sessions = sessions.AsReadOnly();
         }
 
@@ -28,22 +32,37 @@ namespace VoyageForge.Rpc.Transport
         {
             EnsureActive();
             SessionOpenRequest.ValidateKind(kind);
-            if (createByKind != null) throw new InvalidOperationException("请在管理器的 CreateSession 中处理会话类型。");
             factories.Add(kind, create ?? throw new ArgumentNullException(nameof(create)));
         }
 
         /// <summary>同一逻辑会话在首次连接及以后各次恢复之间共享的服务端记录。</summary>
         private sealed class SavedSession
         {
+            /// <summary>客户端声明的会话类型，恢复时必须与原类型一致。</summary>
             public string Kind;
+
+            /// <summary>服务端签发的 32 字节恢复凭据；首次握手时回传给客户端。</summary>
             public byte[] Ticket;
+
+            /// <summary>这条记录对应的逻辑会话。</summary>
             public Session Session;
+
             // 正在绑定的物理连接；握手完成或失败后清空，避免并发接管。
             public ConnectionBase Attempt;
+
+            /// <summary>是否已向业务通知过挂起，避免重复触发 Suspended。</summary>
             public bool Announced;
         }
+
+        /// <summary>派生端点停止监听（关闭监听套接字）。</summary>
         protected abstract void StopListening();
+
+        /// <summary>会话绑定前配置物理连接（例如切换业务帧长度上限）；默认不处理。</summary>
+        /// <param name="connection">即将绑定的连接。</param>
+        /// <param name="maxBytes">会话允许的最大帧长。</param>
         protected virtual void ConfigureConnection(ConnectionBase connection, int maxBytes) { }
+
+        /// <summary>停止监听，并释放未交付的候选会话与全部恢复记录。</summary>
         protected override void StopCore()
         {
             StopListening();
@@ -59,7 +78,7 @@ namespace VoyageForge.Rpc.Transport
             tickets.Remove(Convert.ToBase64String(state.Ticket));
             state.Attempt?.Dispose();
         }
-        protected override void PollRecovery(Session session)
+        protected override void HandleSuspension(Session session)
         {
             if (session.IsSuspended) Announce(saved[session]);
         }
@@ -135,8 +154,7 @@ namespace VoyageForge.Rpc.Transport
                 long run = Generation;
                 if (!resume)
                 {
-                    if (createByKind != null) state.Session = createByKind(state.Kind);
-                    else if (factories.TryGetValue(state.Kind, out var create)) state.Session = create();
+                    if (factories.TryGetValue(state.Kind, out var create)) state.Session = create();
                 }
                 if (run != Generation)
                 {
@@ -150,6 +168,7 @@ namespace VoyageForge.Rpc.Transport
                     return;
                 }
                 ConfigureConnection(socket, state.Session.MaxFrameBytes);
+                state.Session.DispatchOnMainThread = DispatchOnMainThread;
                 state.Session.Bind(socket, retentionMs, resume, start: false);
             }
             catch (Exception error)
@@ -178,7 +197,7 @@ namespace VoyageForge.Rpc.Transport
                 if (resume) NotifyResumed(state.Session);
                 else
                 {
-                    sessions.Add(state.Session);
+                    TrackSession(state.Session);
                     saved.Add(state.Session, state);
                     tickets.Add(Convert.ToBase64String(state.Ticket), state);
                     NotifyConnected(state.Session);

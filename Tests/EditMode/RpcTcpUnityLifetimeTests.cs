@@ -2,6 +2,8 @@ using System;
 using System.Collections;
 using System.Net;
 using System.Net.Sockets;
+using System.Threading;
+using System.Threading.Tasks;
 using NUnit.Framework;
 using UnityEditor;
 using UnityEngine;
@@ -29,6 +31,49 @@ namespace VoyageForge.Rpc.Transport.Tests
             foreach (var existing in UnityEngine.Object.FindObjectsOfType<RpcNetworkManager>())
                 UnityEngine.Object.Destroy(existing.gameObject);
             yield return null;
+        }
+
+        /// <summary>通过回环 TCP 检查两级线程标记，并验证仅返回类型不一致时拒绝调用。</summary>
+        [UnityTest]
+        public IEnumerator 主线程路由与返回类型参与方法编号()
+        {
+            int main = Thread.CurrentThread.ManagedThreadId;
+            var manager = new GameObject("RPC 路由测试").AddComponent<TransportTestManager>();
+            using var server = manager.CreateServer();
+            using var client = manager.CreateClient("routing", () => RoutingClientSession.Create());
+            var address = server.Start(new IPEndPoint(IPAddress.Loopback, 0));
+            client.Start(address);
+            float deadline = Time.realtimeSinceStartup + 5;
+            while (client.CurrentSession == null && Time.realtimeSinceStartup < deadline) yield return null;
+            Assert.NotNull(client.CurrentSession);
+
+            var session = client.CurrentSession;
+            var api = session.Remote<IThreadProbeApi>();
+            var settings = new SerializedObject(manager);
+            settings.FindProperty("maxDispatchPerFrame").intValue = 1;
+            settings.ApplyModifiedPropertiesWithoutUndo();
+
+            ulong frameMethod = MethodIdHasher.Compute("AllForeground", "FrameAsync", Array.Empty<string>(), "global::System.Threading.Tasks.Task<int>");
+            var firstFrame = session.InvokeAsync<int>(frameMethod, Array.Empty<byte>());
+            var secondFrame = session.InvokeAsync<int>(frameMethod, Array.Empty<byte>());
+            var foreground = api.EchoAsync("thread=");
+            var background = api.ThreadAsync();
+            // 用运行时哈希查找生成的 Controller 路由，同时校验两套计算规则。
+            ulong method = MethodIdHasher.Compute("AllForeground", "ThreadAsync", Array.Empty<string>(), "global::System.Threading.Tasks.Task<int>");
+            var controller = session.InvokeAsync<int>(method, Array.Empty<byte>());
+            var mismatch = api.WrongResultAsync("should not run");
+            deadline = Time.realtimeSinceStartup + 5;
+            var calls = new Task[] { foreground, background, controller, mismatch, firstFrame, secondFrame };
+            while (Array.Exists(calls, call => !call.IsCompleted) && Time.realtimeSinceStartup < deadline)
+                yield return null;
+            Assert.IsTrue(Array.TrueForAll(calls, call => call.IsCompleted), "RPC 调用超时");
+            Assert.AreNotEqual(firstFrame.GetAwaiter().GetResult(), secondFrame.GetAwaiter().GetResult(),
+                "每帧预算为 1 时，两次主线程调用必须分帧启动");
+            Assert.AreEqual("thread=" + main, foreground.GetAwaiter().GetResult());
+            Assert.AreNotEqual(main, background.GetAwaiter().GetResult());
+            Assert.AreEqual(main, controller.GetAwaiter().GetResult());
+            var error = Assert.Throws<RpcSessionException>(() => mismatch.GetAwaiter().GetResult());
+            StringAssert.StartsWith("METHOD_NOT_FOUND", error.ErrorCode);
         }
 
         /// <summary>组件禁用后对端应读到 EOF，重新启用和销毁后同一端口可再次绑定。</summary>
@@ -85,7 +130,6 @@ namespace VoyageForge.Rpc.Transport.Tests
             Assert.NotNull(inbound);
             Assert.NotNull(outbound);
             outbound.Suspend();
-            client.Poll();
             go.SetActive(false);
             Assert.AreEqual("CONNECTION_CLOSED", inbound.Closed.Result);
             Assert.AreEqual("CONNECTION_CLOSED", outbound.Closed.Result);
@@ -129,7 +173,7 @@ namespace VoyageForge.Rpc.Transport.Tests
             client.Start(address);
             float deadline = Time.realtimeSinceStartup + 5;
             while ((client.CurrentSession == null || host.Sessions.Count == 0) && Time.realtimeSinceStartup < deadline) yield return null;
-            Assert.NotNull(client.CurrentSession, "默认宿主应自动轮询并交付会话");
+            Assert.NotNull(client.CurrentSession, "管理器应通过队列交付会话");
             var original = host.Sessions[0];
             client.CurrentSession.Suspend();
             deadline = Time.realtimeSinceStartup + 5;
