@@ -40,7 +40,7 @@ namespace VoyageForge.Rpc.Transport
 
                         // 在排队写 Ping 前启动截止计时，避免堵塞的写操作使探测永久悬挂。
                         var deadline = Task.Delay(timeout, ct);
-                        var send = _transport.SendAsync(CmdOp.Ping, Array.Empty<byte>(), ct);
+                        var send = SendHeartbeatAsync(_transport, CmdOp.Ping, ct);
                         if (await Task.WhenAny(send, deadline).ConfigureAwait(false) == deadline && !send.IsCompleted)
                             Close("HEARTBEAT_TIMEOUT");
 

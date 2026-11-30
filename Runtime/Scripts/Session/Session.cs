@@ -19,8 +19,6 @@ namespace VoyageForge.Rpc.Transport
 
         private readonly object _connectionGate = new object();
 
-        // 只给本端发出的请求编号。恢复时替换的是 SessionBinding，这个计数器随 Session 保留。
-        private long _nextCallId;
         private SessionBinding _connection;
         private Timer _expiry;
         private long _expiresAt;
@@ -180,26 +178,6 @@ namespace VoyageForge.Rpc.Transport
                     timer.Change(_retentionMs, Timeout.Infinite);
                 }
             }
-        }
-
-        /// <summary>由生成的调用代理调用；TResponse 在编译期确定，避免运行时 Type 反射。</summary>
-        public Task<TResult> InvokeAsync<TArgs, TResult>(ulong methodId, TArgs args, CancellationToken ct = default)
-        {
-            long id = Interlocked.Increment(ref _nextCallId);
-            var request = new Request<TArgs>(methodId, id, args);
-            return SendAsync<TResult>(request.MethodId, request.CallId, RpcWire.Encode(request.Data), ct);
-        }
-
-        /// <summary>发送已序列化的请求正文，以强类型结果完成对应的等待项。</summary>
-        public Task<TResult> InvokeAsync<TResult>(ulong methodId, byte[] payload, CancellationToken ct = default)
-            => SendAsync<TResult>(methodId, Interlocked.Increment(ref _nextCallId), payload, ct);
-
-        private Task<TResult> SendAsync<TResult>(ulong methodId, long callId, byte[] body, CancellationToken ct)
-        {
-            SessionBinding connection;
-            lock (_connectionGate) connection = _connection?.Started == true ? _connection : null;
-            if (connection == null) return Task.FromException<TResult>(new IOException("Session 当前没有可用连接。"));
-            return connection.SendAsync<TResult>(methodId, callId, body, ct);
         }
 
         /// <summary>永久释放会话与恢复定时器。主动释放后不能再接入新套接字。</summary>

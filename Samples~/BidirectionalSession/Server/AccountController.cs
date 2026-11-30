@@ -11,13 +11,21 @@ namespace VoyageForge.Rpc.Transport.Samples.BidirectionalSession.Server
         [RpcMethod]
         public async Task LoginAsync(string user, string password, CancellationToken ct)
         {
-            ct.ThrowIfCancellationRequested();
-            if (user != "demo" || password != "sample")
-                throw new InvalidOperationException("示例账号或密码错误。");
+            try
+            {
+                ct.ThrowIfCancellationRequested();
+                if (user != "demo" || password != "sample")
+                    throw new InvalidOperationException("示例账号或密码错误。");
 
-            Session.Blackboard["User"] = user;
-            // Login 的响应尚未发出；在同一条 TCP 连接上反向通知客户端。
-            await Session.Remote<INotificationApi>().WelcomeAsync("欢迎 " + user, ct).ConfigureAwait(false);
+                Session.Blackboard["User"] = user;
+            }
+            finally
+            {
+                // Login 的响应尚未发出；在同一条 TCP 连接上反向通知客户端。
+                await Session.Remote<INotificationApi>().WelcomeAsync("欢迎 " + user, ct).ConfigureAwait(false);
+            }
+           
+            
         }
 
         [RpcMethod]

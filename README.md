@@ -82,10 +82,10 @@ await connection.SendAsync(packetToSend);
 ### 从哪里读代码
 
 - **客户端**：`Start(ip, port, key)` 在 TCP 连上后发送 SessionOpen。空 key 申请新会话；传入此前的 `session.ReconnectKey` 可接回服务端会话。自动重连沿用原客户端对象；换一个客户端端点时会创建新的本地对象。[客户端代码](Runtime/Scripts/Tcp/RpcClient.cs)
-- **收帧**：`TcpConnection` 收齐一帧后，`SessionBinding.DispatchAsync` 在同一个 `switch` 分发 SessionOpen、会话应答、Ping/Pong 和业务帧。建立会话前也能响应 Ping；业务帧需要已绑定的 Session。[操作码分发](Runtime/Scripts/Session/Session.Connection.cs)
+- **收帧**：`TcpConnection` 收齐一帧后，`SessionBinding.DispatchAsync` 在同一个 `switch` 分发 SessionOpen、会话应答、Ping/Pong 和业务帧。建立会话前也能响应 Ping；业务帧需要已绑定的 Session。[操作码分发](Runtime/Scripts/Session/Session.Receive.cs)
 - **服务端**：SessionOpen 分支选中 `HandleSessionOpen`，在轮询线程创建或恢复会话并回复 SessionReady。客户端收到确认后才交付可用的 Session。[服务端代码](Runtime/Scripts/Session/RpcServer.cs)
 - **socket 释放**：端点在 `WaitForSocket` 中跟踪连接或握手中的 socket，超时、失败或端点退出时负责关闭。绑定后由 TcpConnection 串行读写并通知 SessionBinding 清理该代请求。服务端握手确认期间，端点还保留未交付的新 Session，确认失败时一并释放。[端点轮询与释放](Runtime/Scripts/Session/RpcPeer.cs)
-- **请求编号**：`Session.InvokeAsync` 给出站请求分配 CallId。当前 SessionBinding 负责等待它的响应。断线恢复后 Session 继续编号，旧绑定的等待项随断线结束。[Session](Runtime/Scripts/Session/Session.cs) · [单条连接的收发](Runtime/Scripts/Session/Session.Connection.cs)
+- **请求编号**：`Session.InvokeAsync` 给出站请求分配 CallId。当前 SessionBinding 负责等待它的响应。断线恢复后 Session 继续编号，旧绑定的等待项随断线结束。[Session](Runtime/Scripts/Session/Session.cs) · [请求发送](Runtime/Scripts/Session/Session.Send.cs)
 
 恢复凭据允许持有者接回原会话。现有 TCP 传输是明文，请在可信网络或加密隧道中使用；凭据仅存于内存，服务端重启后失效。
 

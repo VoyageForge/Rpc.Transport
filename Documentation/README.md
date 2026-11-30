@@ -65,7 +65,7 @@ registry.Register(route); // route.MethodId 是编译期计算的登录方法编
 
 1. **收齐一包。** `TcpConnection` 按帧头长度收齐数据，交付 `CmdOp | Payload`。握手完成后，这条物理连接的接收处理器已绑定到一个 `SessionBinding`，它的 `_owner` 就是本次调用的 Session。[TCP 接收循环](../Runtime/Scripts/Tcp/TcpConnection.cs)
 2. **读取请求前缀。** `DispatchAsync` 遇到 `RpcRequest` 时调用 `RpcWire.ReadRequest`。前 8 字节是 MethodId，接下来的 8 字节是 CallId，二者按大端读取。剩余字节作为 `Request<ReadOnlyMemory<byte>>.Data` 的切片交给下游，此时业务参数仍是序列化数据。[请求解码](../Runtime/Scripts/Session/Request.cs)
-3. **按方法取委托，按类型取实例。** `HandleRequestAsync` 用 MethodId 查当前 Session 的注册表，再执行 `descriptor.Handler(_owner, request, ct)`。登录对应的委托调用 `session.Local<AccountController>()`，后者通过 `LocalExecutor.Local<AccountController>()` 调用工厂，再用 `SetSession(this)` 将当前 Session 绑定给 RPC Controller。默认工厂每次创建新实例，所以示例将登录状态保存在会话黑板中。[入站分发](../Runtime/Scripts/Session/Session.Connection.cs) · [登录实现](../Samples~/BidirectionalSession/Server/AccountController.cs)
+3. **按方法取委托，按类型取实例。** `HandleRequestAsync` 用 MethodId 查当前 Session 的注册表，再执行 `descriptor.Handler(_owner, request, ct)`。登录对应的委托调用 `session.Local<AccountController>()`，后者通过 `LocalExecutor.Local<AccountController>()` 调用工厂，再用 `SetSession(this)` 将当前 Session 绑定给 RPC Controller。默认工厂每次创建新实例，所以示例将登录状态保存在会话黑板中。[入站分发](../Runtime/Scripts/Session/Session.Receive.cs) · [登录实现](../Samples~/BidirectionalSession/Server/AccountController.cs)
 4. **还原参数并执行。** 生成的 `AccountController.DispatchLoginAsync` 用 MemoryPack 将 `packet.Data.Span` 反序列化为 Controller 自己的 `LoginRequest`，取出用户名和密码，再调用 `LoginAsync(user, password, ct)`。取消令牌来自接收端为这次调用创建的取消源。登录过程中可以反向调用客户端的 `WelcomeAsync`，接收循环会继续处理它的响应。
 5. **完成等待中的调用。** 服务端发送 `RpcResponse`，带回原 CallId、成功标志和结果或错误正文。发起端用 CallId 找到当前连接的等待项，按声明的返回类型解码并完成任务。若入站 MethodId 未注册，服务端返回 `METHOD_NOT_FOUND` 错误，流程不会进入 Controller。[响应处理](../Runtime/Scripts/Session/Response.cs)
 
