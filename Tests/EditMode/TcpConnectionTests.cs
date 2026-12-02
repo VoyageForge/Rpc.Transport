@@ -52,6 +52,22 @@ namespace VoyageForge.Rpc.Transport.Tests
             Assert.AreEqual("CONNECTION_CLOSED", session.Closed.Result);
         }
 
+        [Test]
+        public void 活跃连接拒绝重复接管且断开只通知原会话()
+        {
+            using var connection = new MemoryConnection();
+            using var original = new Peer();
+            using var other = new Peer();
+            original.Attach(connection);
+            Assert.Throws<InvalidOperationException>(() => other.Attach(connection));
+            Assert.AreSame(connection, original.Connection);
+            Assert.IsNull(other.Connection);
+            connection.Close();
+            Assert.IsNull(original.Connection);
+            Assert.IsTrue(original.Closed.IsCompleted);
+            Assert.IsFalse(other.Closed.IsCompleted);
+        }
+
         private static void WithConnection(Action<TcpConnection, NetworkStream> test)
         {
             var listener = new TcpListener(IPAddress.Loopback, 0);

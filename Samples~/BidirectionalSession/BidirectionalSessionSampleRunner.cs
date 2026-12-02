@@ -2,7 +2,6 @@ using System;
 using System.Net;
 using System.Threading;
 using VoyageForge.Rpc.Transport.Samples.BidirectionalSession.Client;
-using VoyageForge.Rpc.Transport.Samples.BidirectionalSession.Server;
 using VoyageForge.Rpc.Transport.Tcp;
 using VoyageForge.Rpc.Transport.Unity;
 using UnityEngine;
@@ -24,7 +23,7 @@ namespace VoyageForge.Rpc.Transport.Samples.BidirectionalSession
             {
                 server = RpcNetworkManager.Instance.CreateServer();
 
-                client = RpcNetworkManager.Instance.CreateClient("game", () => ClientSession.Create());
+                client = DemoNetworkManager.CreateGameClient();
                 client.Error += Debug.LogException;
                 server.Error += Debug.LogException;
                 var address = server.Start(new IPEndPoint(IPAddress.Loopback, 0));
@@ -44,8 +43,11 @@ namespace VoyageForge.Rpc.Transport.Samples.BidirectionalSession
         /// <summary>移除网络端点及回调，释放本轮示例的超时资源。</summary>
         private void OnDisable()
         {
+            timeout?.Cancel();
             client?.Dispose();
             server?.Dispose();
+            client = null;
+            server = null;
             timeout?.Dispose();
             timeout = null;
         }

@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <!-- Unity 2022.3 Roslyn Analyzer 加载器以 .NET Standard 2.0 为兼容边界。 -->
+    <TargetFramework>netstandard2.0</TargetFramework>
+    <LangVersion>9.0</LangVersion>
+    <Nullable>enable</Nullable>
+    <AssemblyName>Rpc.Transport.CodeGen</AssemblyName>
+    <RootNamespace>VoyageForge.Rpc.CodeGen</RootNamespace>
+    <IsRoslynComponent>true</IsRoslynComponent>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+    <!-- 可空性告警属于迁移噪音，不升级为错误。 -->
+    <NoWarn>$(NoWarn);CS8618;CS8600;CS8602;CS8603;CS8604;CS8625;CS1591</NoWarn>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="MemoryPack.Generator" Version="1.21.4" GeneratePathProperty="true" PrivateAssets="all" ExcludeAssets="analyzers" />
+    <Reference Include="MemoryPack.Generator">
+      <HintPath>$(PkgMemoryPack_Generator)/analyzers/dotnet/cs/MemoryPack.Generator.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <PackageReference Include="Microsoft.CodeAnalysis.CSharp" Version="4.3.0" PrivateAssets="all" />
+  </ItemGroup>
+</Project>

@@ -1,4 +1,5 @@
 using System;
+using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -18,6 +19,11 @@ namespace VoyageForge.Rpc.Transport
 
         /// <summary>连接生命周期源；关闭时取消，用于让挂起的读写与心跳立即退出。</summary>
         private readonly CancellationTokenSource lifetime = new CancellationTokenSource();
+
+        // 握手阶段仅持有完整包回调；会话确认后才创建本连接的 RPC 状态。
+        private readonly object rpcGate = new object();
+        private Session session;
+        internal OutboundCalls Outbound { get; private set; }
 
         /// <summary>初始化连接并暴露生命周期令牌；此时尚未开始接收。</summary>
         protected ConnectionBase()
@@ -54,6 +60,62 @@ namespace VoyageForge.Rpc.Transport
             StartReceiving();
         }
 
+        /// <summary>接通会话，安装业务收包回调。每条连接只能被一个会话接管一次。</summary>
+        internal void StartRpc(Session owner, int idle, int timeout)
+        {
+            var heartbeat = new SessionHeartbeat(this);
+            lock (rpcGate)
+            {
+                if (IsClosed) throw new IOException("连接已关闭。");
+                if (session != null) throw new InvalidOperationException("连接已有会话。");
+                session = owner;
+                Outbound = new OutboundCalls(this);
+                var inbound = new InboundCalls(owner, this);
+                Volatile.Write(ref consumer, packet => DispatchRpcAsync(packet, inbound, heartbeat));
+            }
+
+            try
+            {
+                heartbeat.MarkFrameReceived();
+                _ = heartbeat.MonitorHeartbeatAsync(idle, timeout, Lifetime);
+                StartReceiving();
+            }
+            catch
+            {
+                Close("CONNECTION_LOST");
+                throw;
+            }
+        }
+
+        /// <summary>RPC 使用交付本包的物理连接收发响应，读循环可继续处理反向调用。</summary>
+        private async Task DispatchRpcAsync(ReadOnlyMemory<byte> packet, InboundCalls inbound, SessionHeartbeat heartbeat)
+        {
+            if (packet.IsEmpty) throw new InvalidDataException("RPC 消息包缺少操作码。");
+            var op = (CmdOp)packet.Span[0];
+            var payload = packet.Slice(1);
+            heartbeat.MarkFrameReceived();
+            switch (op)
+            {
+                case CmdOp.Ping:
+                    await SessionHeartbeat.SendHeartbeatAsync(this, CmdOp.Pong).ConfigureAwait(false);
+                    break;
+                case CmdOp.Pong:
+                    break;
+                case CmdOp.RpcResponse:
+                    Outbound.HandleResponse(payload);
+                    break;
+                case CmdOp.RpcRequest:
+                    // Controller 可以反向调用对端；读循环继续接收该调用的响应。
+                    _ = inbound.HandleRequestAsync(RpcWire.ReadRequest(payload), Lifetime);
+                    break;
+                case CmdOp.RpcCancel:
+                    inbound.HandleCancel(payload);
+                    break;
+                default:
+                    throw new InvalidDataException("当前连接状态不能处理操作码：" + op);
+            }
+        }
+
         /// <summary>交付完整包。派生类须等待此任务完成再读取下一包。</summary>
         protected Task DeliverPacketAsync(ReadOnlyMemory<byte> packet)
         {
@@ -68,7 +130,10 @@ namespace VoyageForge.Rpc.Transport
         protected abstract void CloseTransport();
 
         /// <summary>主动释放连接；与对端断开使用同一套关闭流程。</summary>
-        public void Dispose() => Close("CONNECTION_CLOSED");
+        public void Dispose() => Close();
+
+        /// <summary>结束本次物理连接；关联的会话按自身恢复策略处理断开。</summary>
+        public void Close() => Close("CONNECTION_CLOSED");
 
         /// <summary>
         /// 关闭连接：先关闭底层传输唤醒挂起的读写，再取消生命周期令牌，
@@ -96,7 +161,17 @@ namespace VoyageForge.Rpc.Transport
                 var notify = Disconnected;
                 Disconnected = null;
                 PacketReceived = null;
-                Volatile.Write(ref consumer, null);
+                Session owner;
+                lock (rpcGate)
+                {
+                    owner = session;
+                    session = null;
+                    Volatile.Write(ref consumer, null);
+                }
+
+                // 在外部断开回调前结束本连接的等待项。旧连接只能通知自己原先关联的会话。
+                Outbound?.FailAllPending(reason);
+                owner?.Lost(this, reason);
                 notify?.Invoke(reason);
             }
         }

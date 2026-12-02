@@ -7,7 +7,6 @@ using VoyageForge.Rpc.Transport.Unity;
 using UnityEngine;
 using UnityEngine.UIElements;
 using VoyageForge.Rpc.Transport.Samples.BidirectionalSession.Client;
-using VoyageForge.Rpc.Transport.Samples.BidirectionalSession.Server;
 using VoyageForge.Rpc.Transport.Samples.BidirectionalSession.Shared;
 
 namespace VoyageForge.Rpc.Transport.Samples.BidirectionalSession
@@ -46,7 +45,6 @@ namespace VoyageForge.Rpc.Transport.Samples.BidirectionalSession
             root.Q<Button>("login").clicked -= Login;
             root.Q<Button>("profile").clicked -= Profile;
             ReleaseSessions();
-            busy = false;
         }
 
         /// <summary>启动本机服务端并连接其实际端口，分别接收两端的会话。</summary>
@@ -58,36 +56,17 @@ namespace VoyageForge.Rpc.Transport.Samples.BidirectionalSession
             {
                 incoming = RpcNetworkManager.Instance.CreateServer();
 
-                outgoing = RpcNetworkManager.Instance.CreateClient("game", () => ClientSession.Create());
-                incoming.Connected += session =>
-                {
-                    server = session;
-                    Ready();
-                };
-                outgoing.Suspended += _ =>
-                {
-                    Log("连接中断，正在恢复原会话");
-                    RefreshControls();
-                };
-                outgoing.Resumed += _ =>
-                {
-                    Log("已恢复原会话");
-                    RefreshControls();
-                };
-                outgoing.Disconnected += (_, reason) =>
-                {
-                    Disconnect();
-                    Log(reason);
-                };
+                outgoing = DemoNetworkManager.CreateGameClient();
+                incoming.Connected += OnServerConnected;
+                outgoing.Connected += OnClientConnected;
+                outgoing.Suspended += OnSuspended;
+                outgoing.Resumed += OnResumed;
+                outgoing.Disconnected += OnDisconnected;
                 incoming.Error += error => Log(error.Message);
                 outgoing.Error += ConnectionFailed;
                 var address = incoming.Start(new IPEndPoint(IPAddress.Loopback, 0));
                 Set("endpoint", address + " · TCP");
-                outgoing.Start(address.Address.ToString(), address.Port, completed: session =>
-                {
-                    client = session;
-                    Ready();
-                });
+                outgoing.Start(address);
             }
             catch (Exception error)
             {
@@ -95,6 +74,36 @@ namespace VoyageForge.Rpc.Transport.Samples.BidirectionalSession
             }
 
             RefreshControls();
+        }
+
+        private void OnServerConnected(Session session)
+        {
+            server = session;
+            Ready();
+        }
+
+        private void OnClientConnected(ClientSession session)
+        {
+            client = session;
+            Ready();
+        }
+
+        private void OnSuspended(ClientSession session)
+        {
+            Log("连接中断，正在恢复原会话");
+            RefreshControls();
+        }
+
+        private void OnResumed(ClientSession session)
+        {
+            Log("已恢复原会话，可直接查询断线前的用户");
+            RefreshControls();
+        }
+
+        private void OnDisconnected(ClientSession session, string reason)
+        {
+            Disconnect();
+            Log(reason);
         }
 
         /// <summary>关闭当前 TCP 套接字，验证重新接入后仍可查询原黑板中的用户。</summary>
@@ -142,7 +151,6 @@ namespace VoyageForge.Rpc.Transport.Samples.BidirectionalSession
         }
 
         /// <summary>向服务端登录，在主线程完成回调中显示双向调用结果。</summary>
-        /// <summary>保留最近十条示例日志并刷新日志区域。</summary>
         private void Login()
         {
             var user = root.Q<TextField>("user").value;
@@ -223,6 +231,7 @@ namespace VoyageForge.Rpc.Transport.Samples.BidirectionalSession
         /// <summary>更新指定名称的界面标签。</summary>
         private void Set(string name, string value) => root.Q<Label>(name).text = value;
 
+        /// <summary>保留最近十条调用记录。</summary>
         private void Log(string entry)
         {
             if (entries.Count == 10) entries.Dequeue();

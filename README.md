@@ -10,7 +10,7 @@ Unity 2022.3 的双向 TCP RPC 包。每条活跃连接在两端各绑定一个 
 
 | 调用 | 执行位置 |
 |---|---|
-| `session.Local<UserController>()` | 本端。用注册工厂取得 Controller 并绑定当前连接。 |
+| `session.Local<UserController>()` | 本端。用注册工厂取得 Controller，RPC Controller 可访问当前逻辑会话。 |
 | `session.Remote<IAccountApi>()` | 对端。调用代理的方法时发送请求。 |
 
 Session 用 `[RpcApi]` 声明出站契约，用 `[RpcControllerBinding]` 选择入站 Controller。托管客户端向端点传入 `() => ClientSession.Create()` 工厂，端点在握手完成时绑定连接。MethodId v3 由协议名、方法名、有序业务参数类型和方法声明的完整返回类型计算。例如，`Task<string>` 使用规范名 `global::System.Threading.Tasks.Task<string>`，无结果的 `Task` 使用 `global::System.Threading.Tasks.Task`。升级后应同时重新编译并部署两端，旧版生成的 MethodId 无法命中新路由。每次调用的取消令牌可通过取消帧通知对端。
@@ -18,6 +18,8 @@ Session 用 `[RpcApi]` 声明出站契约，用 `[RpcControllerBinding]` 选择�
 登录状态由业务代码写入当前 Session 的 `Blackboard`，后续 Controller 从同一连接读取。字典支持并发访问，字典中对象的线程安全由业务代码负责。
 
 从登录示例跟踪 Controller 工厂注册、MethodId 分发、MemoryPack 参数解码和响应匹配，见[从收到登录请求到执行 AccountController](Documentation/README.md#从收到登录请求到执行-accountcontroller)。
+
+RPC 生成器及构建脚本随 Transport 包发布。[生成代码与构建入口](CodeGen~/README.md) · [Session 与 Connection 的职责](Documentation/SessionArchitecture.md)
 
 ## MemoryPack 依赖
 
@@ -79,24 +81,26 @@ connection.StartReceiving();
 await connection.SendAsync(packetToSend);
 ```
 
-每次重连都创建新的 `TcpConnection`。同一个逻辑 Session 可绑定多代连接，每代的待响应调用和心跳由 `SessionBinding` 管理。[物理连接实现](Runtime/Scripts/Tcp/TcpConnection.cs)
+每次重连都创建新的 `TcpConnection`。同一个逻辑 Session 可绑定多代连接，每条连接负责自己的在途调用和心跳，挂起时 `Session.Connection` 返回 `null`。[物理连接实现](Runtime/Scripts/Tcp/TcpConnection.cs)
 
 ## 断线恢复
 
 `server.Sessions` 包含已交付和恢复窗口内的会话。首次握手按 Kind 调用工厂并签发凭据；恢复时校验凭据与类型，接回原会话并跳过工厂调用。
 
 - `Connected` 交付新会话。意外断线或心跳超时时触发 `Suspended`，在途调用结束，挂起期间的新调用返回连接错误。业务请求不会自动重发。
-- 主动连接端尝试恢复，失败后从 250 毫秒退避到最多 4 秒。握手成功后触发 `Resumed`。每次绑定有独立的流、心跳、请求取消源和写锁。
+- 主动连接端尝试恢复，失败后从 250 毫秒退避到最多 4 秒。握手成功后触发 `Resumed`。每条物理连接有独立的流、心跳、请求取消源和写锁。
 - 默认保留 30 秒，可通过 `retentionMilliseconds` 配置。失效凭据返回 `RESUME_REJECTED`；挂起超时返回 `RESUME_EXPIRED`。永久结束由 `Closed` 和 `Disconnected` 报告。端点交付关闭事件时移除记录。释放端点会立即清理握手中的套接字、挂起会话、定时器和重试。
 - `Session.Suspend()` 可用于演练临时断线。`Dispose()` 永久释放本端；对端收到 TCP 关闭后按自己的保留窗口回收。示例面板可依次点击「登录」「模拟断线」「查询用户」验证状态保留。
+
+自动恢复的触发、退避、凭据拒绝和停止清理集中在 [ClientReconnect](Runtime/Scripts/Tcp/ClientReconnect.cs)。首次挂起立即尝试；手动恢复会取消旧的延迟任务。
 
 ### 从哪里读代码
 
 - **客户端**：`Start(ip, port, key)` 在 TCP 连上后发送 SessionOpen。空 key 申请新会话；传入此前的 `session.ReconnectKey` 可接回服务端会话。自动重连沿用原客户端对象；换一个客户端端点时会创建新的本地对象。[客户端代码](Runtime/Scripts/Tcp/RpcClient.cs)
-- **收帧**：`TcpConnection` 收齐一帧后，`SessionBinding.DispatchAsync` 在同一个 `switch` 分发 SessionOpen、会话应答、Ping/Pong 和业务帧。建立会话前也能响应 Ping；业务帧需要已绑定的 Session。[操作码分发](Runtime/Scripts/Session/Session.Receive.cs)
+- **收帧**：TCP 读循环始终交付完整包。握手阶段由 SessionHandshake 接收 SessionOpen、应答和心跳；确认并激活后，同一连接的接收回调切换到业务分发。[握手](Runtime/Scripts/Session/SessionHandshake.cs) · [业务分发](Runtime/Scripts/Abstractions/ConnectionBase.cs)
 - **服务端**：SessionOpen 分支选中 `HandleSessionOpen`，在宿主线程创建或恢复会话并回复 SessionReady。客户端收到确认后才交付可用的 Session。[服务端代码](Runtime/Scripts/Session/RpcServer.cs)
-- **socket 释放**：端点在 `WaitForSocket` 中跟踪连接或握手中的 socket，超时、失败或端点退出时负责关闭。绑定后由 TcpConnection 串行读写并通知 SessionBinding 清理该代请求。服务端握手确认期间，端点还保留未交付的新 Session，确认失败时一并释放。[端点事件与释放](Runtime/Scripts/Session/RpcPeer.cs)
-- **请求编号**：`Session.InvokeAsync` 给出站请求分配 CallId。当前 SessionBinding 负责等待它的响应。断线恢复后 Session 继续编号，旧绑定的等待项随断线结束。[Session](Runtime/Scripts/Session/Session.cs) · [请求发送](Runtime/Scripts/Session/Session.Send.cs)
+- **socket 释放**：端点在 `WaitForSocket` 中跟踪连接或握手中的 socket，超时、失败或端点退出时负责关闭。绑定后由 TcpConnection 串行读写，关闭时由 ConnectionBase 清理本连接的请求并通知 Session。服务端握手确认期间，端点还保留未交付的新 Session，确认失败时一并释放。[端点事件与释放](Runtime/Scripts/Session/RpcPeer.cs)
+- **请求编号**：`Session.InvokeAsync` 给出站请求分配 CallId。发出请求的 Connection 负责等待它的响应。断线恢复后 Session 继续编号，旧连接的等待项随断线结束。[Session](Runtime/Scripts/Session/Session.cs) · [请求发送](Runtime/Scripts/Session/OutboundCalls.cs)
 
 恢复凭据允许持有者接回原会话。现有 TCP 传输是明文，请在可信网络或加密隧道中使用；凭据仅存于内存，服务端重启后失效。
 

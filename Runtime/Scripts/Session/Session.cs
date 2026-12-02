@@ -9,7 +9,7 @@ using VoyageForge.Rpc.Transport.Tcp;
 namespace VoyageForge.Rpc.Transport
 {
     /// <summary>可接管消息连接的双向 RPC Session。网络路由只使用 MethodId，业务 Payload 使用 MemoryPack。</summary>
-    public abstract partial class Session : IDisposable
+    public abstract class Session : IDisposable
     {
         /// <summary>
         /// 会话连接状态变化的内部通知。
@@ -37,8 +37,8 @@ namespace VoyageForge.Rpc.Transport
         /// <summary>保护会话绑定、恢复定时器和释放状态的锁；所有终态切换都在锁内完成。</summary>
         private readonly object _connectionGate = new object();
 
-        /// <summary>当前代次的连接绑定；断线后置空，恢复成功后替换为新绑定。</summary>
-        private SessionBinding _connection;
+        /// <summary>当前会话用于收发 RPC 的连接；断线后清空，恢复成功后指向新的物理连接。</summary>
+        private ConnectionBase _connection;
 
         /// <summary>可恢复会话的回收定时器；非 null 表示当前处于挂起窗口。</summary>
         private Timer _expiry;
@@ -99,14 +99,17 @@ namespace VoyageForge.Rpc.Transport
         public ConcurrentDictionary<string, object> Blackboard { get; } =
             new ConcurrentDictionary<string, object>(StringComparer.Ordinal);
 
-        /// <summary>当前代次是否已绑定并允许收发业务帧。</summary>
-        public bool IsConnected
+        /// <summary>当前已经完成接入的物理连接；初始、挂起和关闭期间返回 null。</summary>
+        public ConnectionBase Connection
         {
             get
             {
-                lock (_connectionGate) return _connection?.Started == true;
+                lock (_connectionGate) return _connection?.IsClosed == false ? _connection : null;
             }
         }
+
+        /// <summary>当前是否有可收发业务帧的连接。</summary>
+        public bool IsConnected => Connection != null;
 
         /// <summary>当前套接字已释放，但逻辑会话仍在恢复窗口内。</summary>
         public bool IsSuspended
@@ -114,6 +117,55 @@ namespace VoyageForge.Rpc.Transport
             get
             {
                 lock (_connectionGate) return _expiry != null;
+            }
+        }
+
+        /// <summary>连续多久没有收到完整帧时发出 Ping。默认 15 秒，派生会话可在 Attach 前覆写。</summary>
+        protected virtual int HeartbeatIdleMilliseconds => 15000;
+
+        /// <summary>从开始发送 Ping 起，最多等待对端活动的时间。默认 10 秒，包含等待写锁的时间。</summary>
+        protected virtual int HeartbeatTimeoutMilliseconds => 10000;
+
+        // 只给本端发出的请求编号。恢复时替换的是 ConnectionBase，这个计数器随 Session 保留。
+        private long _nextCallId;
+
+        /// <summary>由生成的调用代理调用；TResponse 在编译期确定，避免运行时 Type 反射。</summary>
+        public Task<TResult> InvokeAsync<TArgs, TResult>(ulong methodId, TArgs args, CancellationToken ct = default)
+        {
+            long id = Interlocked.Increment(ref _nextCallId);
+            var request = new Request<TArgs>(methodId, id, args);
+            return SendAsync<TResult>(request.MethodId, request.CallId, RpcWire.Encode(request.Data), ct);
+        }
+
+        /// <summary>发送已序列化的请求正文，以强类型结果完成对应的等待项。</summary>
+        public Task<TResult> InvokeAsync<TResult>(ulong methodId, byte[] payload, CancellationToken ct = default)
+            => SendAsync<TResult>(methodId, Interlocked.Increment(ref _nextCallId), payload, ct);
+
+        private Task<TResult> SendAsync<TResult>(ulong methodId, long callId, byte[] body, CancellationToken ct)
+        {
+            var connection = Connection;
+            if (connection == null) return Task.FromException<TResult>(new IOException("Session 当前没有可用连接。"));
+            return connection.Outbound.SendAsync<TResult>(methodId, callId, body, ct);
+        }
+
+        /// <summary>在当前会话中按 MethodId 分发请求，返回成功标记和已编码的响应正文。</summary>
+        internal async Task<(bool Success, byte[] Body)> ExecuteRequestAsync(Request<ReadOnlyMemory<byte>> request,
+            CancellationToken ct)
+        {
+            if (!_registry.TryGet(request.MethodId, out RpcMethodDescriptor descriptor))
+                return (false, RpcWire.Encode("METHOD_NOT_FOUND:0x" + request.MethodId.ToString("X16")));
+
+            if (descriptor.RunOnMainThread)
+            {
+                // 标记为主线程的方法：后台只负责解码参数，真正的 Controller 调用
+                // 交给宿主（RpcNetworkManager）在主线程执行，避免直接碰 Unity API。
+                var invoke = descriptor.PrepareMainThreadCall(this, request, ct);
+                return (true, await DispatchOnMainThread(invoke, ct).ConfigureAwait(false));
+            }
+            else
+            {
+                // 普通方法直接在当前接收线程执行，不阻塞读循环（await 期间下一包可继续派发）。
+                return (true, await descriptor.Handler(this, request, ct).ConfigureAwait(false));
             }
         }
 
@@ -125,61 +177,65 @@ namespace VoyageForge.Rpc.Transport
         }
 
         /// <summary>接管一条消息连接，启动 RPC 收发与心跳。</summary>
-        public void Attach(ConnectionBase connection) => Bind(connection, 0, false);
+        public void Attach(ConnectionBase connection) => Attach(connection, 0, false);
 
-        /// <summary>
-        /// 把一条物理连接绑定到本会话并启动收发。
-        /// 校验：会话未释放、没有既有连接、恢复状态与本次意图一致、恢复未过期、
-        /// 需要主线程的会话必须有主线程调度入口、心跳配置合法。
-        /// </summary>
-        /// <param name="client">已连接的物理连接。</param>
-        /// <param name="retentionMs">恢复窗口长度；0 表示断线即结束。</param>
-        /// <param name="resume">本次绑定是否用于恢复既有会话。</param>
-        /// <param name="start">是否立即启动读循环与心跳；服务端握手确认前传 false。</param>
-        internal void Bind(ConnectionBase client, int retentionMs, bool resume, bool start = true)
+        /// <summary>端点在发送确认前检查会话是否可接入，期间保留原恢复期限。</summary>
+        internal void ValidateAttach(bool resume)
         {
-            if (client == null) throw new ArgumentNullException(nameof(client));
-            lock (_connectionGate)
-            {
-                if (_disposed) throw new ObjectDisposedException(GetType().Name);
-                if (_connection != null || resume != (_expiry != null))
-                    throw new InvalidOperationException("会话状态不允许绑定该连接。");
-                if (resume && System.Diagnostics.Stopwatch.GetTimestamp() >= _expiresAt)
-                {
-                    Terminate("RESUME_EXPIRED");
-                    throw new InvalidOperationException("会话恢复窗口已结束。");
-                }
-
-                if (_registry.RequiresMainThread && DispatchOnMainThread == null)
-                    throw new InvalidOperationException("主线程 RPC 需要通过 RpcNetworkManager 创建端点。");
-
-                int idle = HeartbeatIdleMilliseconds;
-                int timeout = HeartbeatTimeoutMilliseconds;
-                if (idle <= 0 || timeout <= 0) throw new InvalidOperationException("心跳配置必须为正数。");
-                if (client.IsClosed) throw new IOException("连接已关闭。");
-                var connection = new SessionBinding(this, client, idle, timeout);
-                _expiry?.Dispose();
-                _expiry = null;
-                _retentionMs = retentionMs;
-                _connection = connection;
-                if (start) connection.Start();
-            }
+            lock (_connectionGate) CheckAttachState(resume);
         }
 
-        /// <summary>服务端写完握手确认帧后才允许发送 RPC，避免业务帧抢占握手响应。</summary>
-        internal void Activate(ConnectionBase socket)
+        // 调用方持有会话锁。确认前与实际接入时都要检查，以覆盖写确认期间到期的情况。
+        private (int Idle, int Timeout) CheckAttachState(bool resume)
         {
+            if (_disposed) throw new ObjectDisposedException(GetType().Name);
+            if (_connection != null || resume != (_expiry != null))
+                throw new InvalidOperationException("会话状态不允许接入该连接。");
+            if (resume && System.Diagnostics.Stopwatch.GetTimestamp() >= _expiresAt)
+            {
+                Terminate("RESUME_EXPIRED");
+                throw new InvalidOperationException("会话恢复窗口已结束。");
+            }
+            if (_registry.RequiresMainThread && DispatchOnMainThread == null)
+                throw new InvalidOperationException("主线程 RPC 需要通过 RpcNetworkManager 创建端点。");
+            int idle = HeartbeatIdleMilliseconds;
+            int timeout = HeartbeatTimeoutMilliseconds;
+            if (idle <= 0 || timeout <= 0)
+                throw new InvalidOperationException("心跳配置必须为正数。");
+            return (idle, timeout);
+        }
+
+        /// <summary>确认后接入连接。激活失败时保留挂起的原会话及其到期定时器。</summary>
+        internal void Attach(ConnectionBase connection, int retentionMs, bool resume)
+        {
+            if (connection == null) throw new ArgumentNullException(nameof(connection));
             lock (_connectionGate)
             {
-                if (_connection == null || !_connection.Owns(socket)) throw new IOException("握手连接已释放。");
-                _connection.Start();
+                // 写握手确认和回到宿主线程之间，会话可能过期或被业务主动关闭。
+                var heartbeat = CheckAttachState(resume);
+                _connection = connection;
+                try
+                {
+                    // 自定义传输可能在启动时同步交付首包；此时业务也应能使用当前连接反向调用。
+                    connection.StartRpc(this, heartbeat.Idle, heartbeat.Timeout);
+                    if (connection.IsClosed) throw new IOException("接入期间连接已关闭。");
+                }
+                catch
+                {
+                    _connection = null;
+                    throw;
+                }
+
+                _retentionMs = retentionMs;
+                _expiry?.Dispose();
+                _expiry = null;
             }
         }
 
         /// <summary>主动丢弃当前传输，保留逻辑会话供恢复；永久退出请调用 Dispose。</summary>
         public void Suspend()
         {
-            SessionBinding connection;
+            ConnectionBase connection;
             lock (_connectionGate)
             {
                 if (_disposed) throw new ObjectDisposedException(GetType().Name);
@@ -193,12 +249,14 @@ namespace VoyageForge.Rpc.Transport
         /// <summary>回收旧连接。只有当前代次可以挂起会话；已排队的旧定时器不能终止新连接。</summary>
         /// <param name="connection">刚断开的绑定，若不是当前代次则忽略。</param>
         /// <param name="reason">断开原因，作为会话结束时的原因文本。</param>
-        private void Lost(SessionBinding connection, string reason)
+        internal void Lost(ConnectionBase connection, string reason)
         {
             lock (_connectionGate)
             {
                 if (_connection != connection) return;
                 _connection = null;
+                // 候选连接在激活期间同步关闭时，原恢复定时器仍然有效。
+                if (_expiry != null) return;
                 if (_retentionMs == 0)
                 {
                     _disposed = true;
@@ -220,6 +278,7 @@ namespace VoyageForge.Rpc.Transport
                     timer.Change(_retentionMs, Timeout.Infinite);
                 }
             }
+
             StateChanged?.Invoke();
         }
 
@@ -228,7 +287,7 @@ namespace VoyageForge.Rpc.Transport
 
         internal void Terminate(string reason)
         {
-            SessionBinding connection;
+            ConnectionBase connection;
             lock (_connectionGate)
             {
                 if (_disposed) return;

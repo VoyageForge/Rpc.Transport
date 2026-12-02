@@ -16,7 +16,7 @@ namespace VoyageForge.Rpc.Transport.Tcp
         private readonly Func<TSession> createSession;
 
         /// <summary>当前这条客户端会话的本地记录；断线恢复期间保留，用于定位原地址与凭据。</summary>
-        private SavedSession current;
+        private ClientReconnect<TSession> current;
 
         /// <summary>已经建立的本地会话，挂起期间仍可读取黑板。</summary>
         public TSession CurrentSession => current?.Session;
@@ -28,51 +28,19 @@ namespace VoyageForge.Rpc.Transport.Tcp
             createSession = create ?? throw new ArgumentNullException(nameof(create));
         }
 
-        /// <summary>首次连接后保留的客户端状态，断线期间用于定位原服务端并安排下一次握手。</summary>
-        private sealed class SavedSession
+        protected override void Forget(TSession session) => StopCore();
+
+        protected override void StopCore()
         {
-            /// <summary>本地逻辑会话；恢复时沿用同一实例，黑板与代理都不重建。</summary>
-            public TSession Session;
-
-            /// <summary>服务端首次握手签发的恢复凭据。</summary>
-            public byte[] Ticket;
-
-            /// <summary>上次成功连接的服务端地址，重试时复用。</summary>
-            public IPEndPoint Address;
-
-            /// <summary>正在进行的握手连接；完成后清空，避免并发恢复。</summary>
-            public TcpConnection Attempt;
-
-            /// <summary>是否已向业务通知过挂起。</summary>
-            public bool Announced;
-
-            /// <summary>下一次重试前的等待毫秒数，按指数退避增长到 4 秒。</summary>
-            public int RetryDelayMs = 250;
-        }
-
-        protected override void Forget(TSession session)
-        {
-            current?.Attempt?.Dispose();
+            current?.Dispose();
             current = null;
         }
 
-        protected override void StopCore() => current = null;
+        /// <summary>把挂起通知交给当前会话的恢复记录，由它决定何时发起下一次握手。</summary>
+        protected override void HandleSuspension(TSession session) => current?.OnSuspended();
 
-        /// <summary>会话转入挂起后：通知业务一次，并按退避策略发起下一次恢复握手。</summary>
-        protected override void HandleSuspension(TSession session)
-        {
-            if (!session.IsSuspended) return;
-            var state = current;
-            if (!state.Announced)
-            {
-                state.Announced = true;
-                NotifySuspended(session);
-            }
-
-            // 回调可能已经停止端点或关闭会话，重试前重新检查状态。
-            if (!disposed && session.IsSuspended && state.Attempt == null)
-                OpenSession(state.Address, state.Ticket, state, null, null);
-        }
+        private void Reconnect(ClientReconnect<TSession> state) =>
+            OpenSession(state.Address, state.Ticket, state, null, null);
 
         /// <summary>连接指定 IP 和端口。可恢复端点首次连接时 key 留空，恢复时传入服务端此前返回的 ReconnectKey。</summary>
         public void Start(string ip, int port, string key = null, Action<TSession> completed = null, Action<Exception> failed = null)
@@ -92,7 +60,7 @@ namespace VoyageForge.Rpc.Transport.Tcp
             var state = current;
             if (state != null)
             {
-                if (!state.Address.Equals(address) || state.Session.ReconnectKey != key || !state.Session.IsSuspended || state.Attempt != null)
+                if (!state.Address.Equals(address) || state.Session.ReconnectKey != key || !state.Session.IsSuspended || state.IsConnecting)
                     throw new InvalidOperationException("客户端已有会话或正在握手。");
                 OpenSession(address, ticket, state, completed, failed);
                 return;
@@ -109,12 +77,12 @@ namespace VoyageForge.Rpc.Transport.Tcp
         }
 
         /// <summary>TCP 建连后发送 SessionOpen。首次握手携带类型，恢复握手同时携带原凭据。</summary>
-        private void OpenSession(IPEndPoint address, byte[] ticket, SavedSession previous,
+        private void OpenSession(IPEndPoint address, byte[] ticket, ClientReconnect<TSession> previous,
             Action<TSession> completed, Action<Exception> failed)
         {
             if (pendingSockets.Count != 0 || (previous == null && current != null)) throw new InvalidOperationException("客户端已有会话或正在握手。");
             var socket = new TcpConnection(address.AddressFamily, new TcpFrameProtocol(SessionOpenRequest.MaxBytes));
-            if (previous != null) previous.Attempt = socket;
+            previous?.BeginAttempt(socket);
 
             /// <summary>握手失败：首次连接直接报错；恢复连接安排重试，不终止本地会话。</summary>
             void OnFailure(Exception error)
@@ -122,7 +90,7 @@ namespace VoyageForge.Rpc.Transport.Tcp
                 if (previous == null) (failed ?? ReportError)(error);
                 else
                 {
-                    ScheduleRetry(previous);
+                    previous.RetryAfterFailure();
                     failed?.Invoke(error);
                 }
             }
@@ -135,8 +103,7 @@ namespace VoyageForge.Rpc.Transport.Tcp
                 if (response.Op == CmdOp.ResumeRejected && previous != null)
                 {
                     socket.Dispose();
-                    previous.Attempt = null;
-                    previous.Session.Terminate("RESUME_REJECTED");
+                    previous.Reject();
                     failed?.Invoke(new IOException("服务端已拒绝恢复会话。"));
                     return;
                 }
@@ -147,27 +114,12 @@ namespace VoyageForge.Rpc.Transport.Tcp
                     OnFailure(new IOException("服务端未接受会话：" + response.Op));
                     return;
                 }
-                var state = previous ?? new SavedSession { Ticket = ticket ?? response.Payload, Address = address };
+                var state = previous ?? new ClientReconnect<TSession>(address, ticket ?? response.Payload,
+                    RunToken, PostEvent, NotifySuspended, Reconnect);
                 BindClientSession(socket, state, previous != null, activated, completed, OnFailure);
             }
             var reply = Exchange(socket, address, ticket, activated.Task);
             WaitForSocket(socket, reply, () => OnReply(reply.Result), OnFailure);
-        }
-
-        /// <summary>清除本次连接尝试，按当前退避间隔安排下次重试，再将后续间隔翻倍，最长 4 秒。</summary>
-        private async void ScheduleRetry(SavedSession state)
-        {
-            state.Attempt = null;
-            var token = RunToken;
-            int delay = state.RetryDelayMs;
-            state.RetryDelayMs = Math.Min(state.RetryDelayMs * 2, 4000);
-            try { await Task.Delay(delay, token).ConfigureAwait(false); }
-            catch (OperationCanceledException) { return; }
-            PostEvent(() =>
-            {
-                if (current == state && state.Session.IsSuspended && state.Attempt == null)
-                    HandleSuspension(state.Session);
-            }, token);
         }
 
         /// <summary>客户端建立 TCP 连接，发送 SessionOpen，然后等待服务端的会话应答。</summary>
@@ -182,39 +134,42 @@ namespace VoyageForge.Rpc.Transport.Tcp
         {
             await socket.ConnectAsync(address).ConfigureAwait(false);
             await socket.SendAsync(CmdOp.SessionOpen, new SessionOpenRequest { SessionKind = kind, ReconnectKey = ticket }.Encode()).ConfigureAwait(false);
-            return await Session.SessionBinding.ReceiveHandshakeAsync(socket, activation, expectOpen: false).ConfigureAwait(false);
+            return await SessionHandshake.ReceiveHandshakeAsync(socket, activation, expectOpen: false).ConfigureAwait(false);
         }
 
         /// <summary>仅在宿主线程创建、注册会话和派发事件。恢复路径不会再次调用业务工厂。</summary>
-        private void BindClientSession(TcpConnection socket, SavedSession state, bool resume, TaskCompletionSource<bool> activated, Action<TSession> completed, Action<Exception> failed)
+        private void BindClientSession(TcpConnection socket, ClientReconnect<TSession> state, bool resume, TaskCompletionSource<bool> activated, Action<TSession> completed, Action<Exception> failed)
         {
-            state.Attempt = null;
             try
             {
                 long run = Generation;
                 if (!resume) state.Session = createSession() ?? throw new InvalidOperationException("会话工厂返回空值。");
                 if (run != Generation)
                 {
+                    state.Dispose();
                     state.Session.Dispose();
                     socket.Dispose();
                     return;
                 }
                 socket.SetFrameProtocol(new TcpFrameProtocol(state.Session.MaxFrameBytes));
                 state.Session.DispatchOnMainThread = DispatchOnMainThread;
-                state.Session.Bind(socket, retentionMs, resume);
+                state.Session.Attach(socket, retentionMs, resume);
                 state.Session.ReconnectKey = Convert.ToBase64String(state.Ticket);
             }
             catch (Exception error)
             {
                 socket.Dispose();
-                if (!resume) state.Session?.Dispose();
+                if (!resume)
+                {
+                    state.Dispose();
+                    state.Session?.Dispose();
+                }
                 failed?.Invoke(error);
                 return;
             }
             activated.TrySetResult(true);
             current = state;
-            state.Announced = false;
-            state.RetryDelayMs = 250;
+            state.Connected();
             if (resume) NotifyResumed(state.Session);
             else { TrackSession(state.Session); NotifyConnected(state.Session); }
             if (current == state && !state.Session.Closed.IsCompleted) completed?.Invoke(state.Session);

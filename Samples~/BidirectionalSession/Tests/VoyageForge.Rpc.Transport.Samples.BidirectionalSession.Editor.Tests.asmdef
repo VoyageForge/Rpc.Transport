@@ -1,0 +1,18 @@
+{
+  "name": "VoyageForge.Rpc.Transport.Samples.BidirectionalSession.Editor.Tests",
+  "references": [
+    "VoyageForge.Rpc.Transport.Samples.BidirectionalSession",
+    "VoyageForge.Rpc.Transport.Samples.BidirectionalSession.Client",
+    "VoyageForge.Rpc.Transport.Samples.BidirectionalSession.Server",
+    "VoyageForge.Rpc.Transport.Samples.BidirectionalSession.Shared",
+    "VoyageForge.Rpc.Transport",
+    "VoyageForge.Rpc.Executor"
+  ],
+  "includePlatforms": [
+    "Editor"
+  ],
+  "autoReferenced": false,
+  "optionalUnityReferences": [
+    "TestAssemblies"
+  ]
+}

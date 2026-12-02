@@ -6,7 +6,7 @@
 
 在 `ConnectionBase` 边界，一个完整 RPC 包的内容为 `CmdOp | Payload`。`TcpConnection` 写入时把包的首字节放到固定头的第 5 字节，读取时按 Length 收齐正文，再交付原包。只有 RPC 分发器解释 CmdOp。会话握手和后续业务包共用一个 TCP 读循环，握手处理期间后续字节留在流中，直到持有者激活会话。
 
-当前系统消息包括 Ping、Pong、RPC Request、RPC Response、RPC Cancel 和可选的会话恢复握手；不包含登录握手或鉴权消息。业务请求 DTO 由 Executor Source Generator 生成，并通过 MemoryPack 序列化。
+当前系统消息包括 Ping、Pong、RPC Request、RPC Response、RPC Cancel 和可选的会话恢复握手；不包含登录握手或鉴权消息。业务请求 DTO 由 Transport Source Generator 生成，并通过 MemoryPack 序列化。
 
 `CallId` 仅用于将响应和取消通知关联到一次正在进行的调用。Runtime 不保存已完成调用的结果，也不对 Payload 做去重；每次调用都会分配新的 CallId。不要自行复用正在使用的 CallId。
 
@@ -23,7 +23,7 @@ v4 与 v3 帧不兼容，连接两端需同时更新。Length 包含操作前缀
 | ResumeRejected (0x42) | 空；未知会话类型、凭据无效或类型不匹配。客户端恢复旧会话时收到此应答会永久结束本地旧会话 |
 | ResumeBusy (0x43) | 空；原连接尚活跃或另一握手已占用，允许重试 |
 
-客户端建立 TCP 连接后发送 SessionOpen。服务端与客户端通过同一个操作码分发循环处理会话消息及 Ping/Pong；绑定会话前允许心跳，确认后才开放业务 RPC。握手帧的正文限制为 1024 字节，每个握手阶段最多等待 5 秒。
+客户端建立 TCP 连接后发送 SessionOpen。服务端与客户端在同一条 TCP 读循环中先交付握手帧，再交付本次绑定的业务帧；绑定会话前允许心跳，确认后才开放业务 RPC。握手帧的正文限制为 1024 字节，每个握手阶段最多等待 5 秒。
 
 ## 从收到登录请求到执行 AccountController
 
@@ -63,9 +63,9 @@ registry.Register(route); // route.MethodId 是编译期计算的登录方法编
 
 ### 每次请求如何执行
 
-1. **收齐一包。** `TcpConnection` 按帧头长度收齐数据，交付 `CmdOp | Payload`。握手完成后，这条物理连接的接收处理器已绑定到一个 `SessionBinding`，它的 `_owner` 就是本次调用的 Session。[TCP 接收循环](../Runtime/Scripts/Tcp/TcpConnection.cs)
-2. **读取请求前缀。** `DispatchAsync` 遇到 `RpcRequest` 时调用 `RpcWire.ReadRequest`。前 8 字节是 MethodId，接下来的 8 字节是 CallId，二者按大端读取。剩余字节作为 `Request<ReadOnlyMemory<byte>>.Data` 的切片交给下游，此时业务参数仍是序列化数据。[请求解码](../Runtime/Scripts/Session/Request.cs)
-3. **按方法取委托，按类型取实例。** `HandleRequestAsync` 用 MethodId 查当前 Session 的注册表，普通后台方法执行 `descriptor.Handler(_owner, request, ct)`。登录对应的委托调用 `session.Local<AccountController>()`，后者通过 `LocalExecutor.Local<AccountController>()` 调用工厂，再用 `SetSession(this)` 将当前 Session 绑定给 RPC Controller。默认工厂每次创建新实例，所以示例将登录状态保存在会话黑板中。[入站分发](../Runtime/Scripts/Session/Session.Receive.cs) · [登录实现](../Samples~/BidirectionalSession/Server/AccountController.cs)
+1. **收齐一包。** `TcpConnection` 按帧头长度收齐数据，交付 `CmdOp | Payload`。握手完成后，端点选定 Session，该连接的接收回调从握手切换到 RPC 分发。[TCP 接收循环](../Runtime/Scripts/Tcp/TcpConnection.cs)
+2. **读取请求前缀。** `DispatchRpcAsync` 遇到 `RpcRequest` 时调用 `RpcWire.ReadRequest`。前 8 字节是 MethodId，接下来的 8 字节是 CallId，二者按大端读取。剩余字节作为 `Request<ReadOnlyMemory<byte>>.Data` 的切片交给下游，此时业务参数仍是序列化数据。[请求解码](../Runtime/Scripts/Session/Request.cs)
+3. **按方法取委托，按类型取实例。** InboundCalls 建立本次请求的取消作用域，随后由 `Session.ExecuteRequestAsync` 用 MethodId 查询注册表，普通后台方法执行 `descriptor.Handler(this, request, ct)`。登录对应的委托调用 `session.Local<AccountController>()`，后者通过 `LocalExecutor.Local<AccountController>()` 调用工厂，再用 `SetSession(this)` 将当前 Session 绑定给 RPC Controller。默认工厂每次创建新实例，所以示例将登录状态保存在会话黑板中。[入站分发](../Runtime/Scripts/Session/InboundCalls.cs) · [登录实现](../Samples~/BidirectionalSession/Server/AccountController.cs)
 4. **还原参数并执行。** 生成的 `AccountController.DispatchLoginAsync` 用 MemoryPack 将 `packet.Data.Span` 反序列化为 Controller 自己的 `LoginRequest`，取出用户名和密码，再调用 `LoginAsync(user, password, ct)`。取消令牌来自接收端为这次调用创建的取消源。登录过程中可以反向调用客户端的 `WelcomeAsync`，接收循环会继续处理它的响应。
 5. **完成等待中的调用。** 服务端发送 `RpcResponse`，带回原 CallId、成功标志和结果或错误正文。发起端用 CallId 找到当前连接的等待项，按声明的返回类型解码并完成任务。若入站 MethodId 未注册，服务端返回 `METHOD_NOT_FOUND` 错误，流程不会进入 Controller。[响应处理](../Runtime/Scripts/Session/Response.cs)
 
