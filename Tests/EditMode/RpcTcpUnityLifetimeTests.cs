@@ -1,3 +1,4 @@
+using VoyageForge.Rpc.Transport.Tcp;
 using System;
 using System.Collections;
 using System.Net;
@@ -28,9 +29,31 @@ namespace VoyageForge.Rpc.Transport.Tests
         {
             yield return new EnterPlayMode();
             // 当前打开的示例场景可能已有业务管理器。仅在播放实例中移除，隔离测试宿主。
-            foreach (var existing in UnityEngine.Object.FindObjectsOfType<RpcNetworkManager>())
+            foreach (var existing in UnityEngine.Object.FindObjectsOfType<TcpRpcServerHost>())
                 UnityEngine.Object.Destroy(existing.gameObject);
             yield return null;
+        }
+
+        /// <summary>客户端场景无需服务端组件，也无需轮询客户端。派发器关闭时释放客户端。</summary>
+        [UnityTest]
+        public IEnumerator 独立客户端无需场景服务端宿主()
+        {
+            Assert.IsNull(UnityEngine.Object.FindObjectOfType<TcpRpcServerHost>());
+            using var listener = new TcpServer();
+            listener.RegisterSession<Peer>("game");
+            using var client = new TcpRpcClient<Peer>("game", () => new Peer());
+            client.Start(listener.Start(new IPEndPoint(IPAddress.Loopback, 0)));
+            float deadline = Time.realtimeSinceStartup + 5;
+            while (client.CurrentSession == null && Time.realtimeSinceStartup < deadline)
+            {
+                listener.Poll(); // 独立的测试监听器；客户端事件由 Unity 自动交付。
+                yield return null;
+            }
+            var session = client.CurrentSession;
+            Assert.NotNull(session);
+            RpcUnityDispatcher.Instance.gameObject.SetActive(false);
+            Assert.IsTrue(session.Closed.IsCompleted);
+            Assert.Throws<ObjectDisposedException>(client.Poll);
         }
 
         /// <summary>通过回环 TCP 检查两级线程标记，并验证仅返回类型不一致时拒绝调用。</summary>
@@ -40,7 +63,7 @@ namespace VoyageForge.Rpc.Transport.Tests
             int main = Thread.CurrentThread.ManagedThreadId;
             var manager = new GameObject("RPC 路由测试").AddComponent<TransportTestManager>();
             using var server = manager.CreateServer();
-            using var client = manager.CreateClient("routing", () => RoutingClientSession.Create());
+            using var client = new TcpRpcClient<RoutingClientSession>("routing");
             var address = server.Start(new IPEndPoint(IPAddress.Loopback, 0));
             client.Start(address);
             float deadline = Time.realtimeSinceStartup + 5;
@@ -49,7 +72,7 @@ namespace VoyageForge.Rpc.Transport.Tests
 
             var session = client.CurrentSession;
             var api = session.Remote<IThreadProbeApi>();
-            var settings = new SerializedObject(manager);
+            var settings = new SerializedObject(RpcUnityDispatcher.Instance);
             settings.FindProperty("maxDispatchPerFrame").intValue = 1;
             settings.ApplyModifiedPropertiesWithoutUndo();
 
@@ -61,9 +84,10 @@ namespace VoyageForge.Rpc.Transport.Tests
             // 用运行时哈希查找生成的 Controller 路由，同时校验两套计算规则。
             ulong method = MethodIdHasher.Compute("AllForeground", "ThreadAsync", Array.Empty<string>(), "global::System.Threading.Tasks.Task<int>");
             var controller = session.InvokeAsync<int>(method, Array.Empty<byte>());
-            var mismatch = api.WrongResultAsync("should not run");
+            var otherInterface = session.Remote<IThreadInfoApi>().ThreadAsync();
+            var mismatch = session.Remote<IMismatchedProbeApi>().WrongResultAsync("should not run");
             deadline = Time.realtimeSinceStartup + 5;
-            var calls = new Task[] { foreground, background, controller, mismatch, firstFrame, secondFrame };
+            var calls = new Task[] { foreground, background, controller, otherInterface, mismatch, firstFrame, secondFrame };
             while (Array.Exists(calls, call => !call.IsCompleted) && Time.realtimeSinceStartup < deadline)
                 yield return null;
             Assert.IsTrue(Array.TrueForAll(calls, call => call.IsCompleted), "RPC 调用超时");
@@ -72,6 +96,7 @@ namespace VoyageForge.Rpc.Transport.Tests
             Assert.AreEqual("thread=" + main, foreground.GetAwaiter().GetResult());
             Assert.AreNotEqual(main, background.GetAwaiter().GetResult());
             Assert.AreEqual(main, controller.GetAwaiter().GetResult());
+            Assert.AreEqual(-1, otherInterface.GetAwaiter().GetResult());
             var error = Assert.Throws<RpcSessionException>(() => mismatch.GetAwaiter().GetResult());
             StringAssert.StartsWith("METHOD_NOT_FOUND", error.ErrorCode);
         }
@@ -99,6 +124,8 @@ namespace VoyageForge.Rpc.Transport.Tests
             Assert.AreEqual(CmdOp.SessionReady, reply.GetAwaiter().GetResult().Value.Op);
             go.SetActive(false);
             remote.ReceiveTimeout = 2000;
+            var closing = frames.ReadFrameAsync(stream, default).GetAwaiter().GetResult();
+            Assert.AreEqual(CmdOp.SessionClose, closing.Value.Op);
             Assert.AreEqual(-1, remote.GetStream().ReadByte(), "Peer must observe EOF after disable");
             Assert.IsTrue(accepted.Closed.IsCompleted);
             go.SetActive(true);
@@ -118,7 +145,7 @@ namespace VoyageForge.Rpc.Transport.Tests
             var lifetime = go.AddComponent<TransportTestManager>();
             var server = lifetime.CreateServer();
 
-            var client = lifetime.CreateClient("game", () => new Peer());
+            var client = new TcpRpcClient<Peer>("game", () => new Peer());
             Session inbound = null, outbound = null;
             int resumed = 0;
             server.Connected += peer => inbound = peer;
@@ -132,6 +159,8 @@ namespace VoyageForge.Rpc.Transport.Tests
             outbound.Suspend();
             go.SetActive(false);
             Assert.AreEqual("CONNECTION_CLOSED", inbound.Closed.Result);
+            Assert.IsFalse(outbound.Closed.IsCompleted, "独立客户端由派发器托管");
+            client.Dispose();
             Assert.AreEqual("CONNECTION_CLOSED", outbound.Closed.Result);
             yield return null;
             Assert.AreEqual(0, resumed);
@@ -165,16 +194,17 @@ namespace VoyageForge.Rpc.Transport.Tests
         public IEnumerator ExitPlayModeReleasesLiveListener()
         {
             var manager = new GameObject("RPC manager").AddComponent<TransportTestManager>();
-            var host = RpcNetworkManager.Instance.CreateServer();
+            var host = TcpRpcServerHost.Instance.CreateServer();
 
             var address = host.Start(new IPEndPoint(IPAddress.Loopback, 0));
             SessionState.SetInt(PortKey, address.Port);
-            var client = RpcNetworkManager.Instance.CreateClient("game", () => new Peer());
+            var client = new TcpRpcClient<Peer>("game", () => new Peer());
             client.Start(address);
             float deadline = Time.realtimeSinceStartup + 5;
             while ((client.CurrentSession == null || host.Sessions.Count == 0) && Time.realtimeSinceStartup < deadline) yield return null;
             Assert.NotNull(client.CurrentSession, "管理器应通过队列交付会话");
             var original = host.Sessions[0];
+            client.CurrentSession.AutoReconnect = true;
             client.CurrentSession.Suspend();
             deadline = Time.realtimeSinceStartup + 5;
             while (!client.CurrentSession.IsConnected && Time.realtimeSinceStartup < deadline) yield return null;

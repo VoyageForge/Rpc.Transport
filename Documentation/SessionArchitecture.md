@@ -1,6 +1,8 @@
 # 双向 RPC 的职责边界与会话生命周期
 
-设计与实现 · 2026-12-02
+设计与实现 · 2026-12-03
+
+客户端可预先构造 Session 并调用 TCP 扩展 `ConnectAsync`，服务端保持握手后按 Kind 创建实例。客户端默认只挂起，业务可以手动调用 `ReconnectAsync` 或打开 `AutoReconnect`。在线双方主动结束会话都走 SessionClose / SessionClosed。
 
 ## 当前实现
 
@@ -19,7 +21,8 @@ Session 保存黑板、代理和下一个 CallId。每条激活的 Connection �
 | `Connection`（TCP 实现为 `TcpConnection`） | socket 与读写状态、本连接的出站等待项、入站取消源和心跳 | 每次物理接入创建。提供完整包、握手和断开回调；断开时结束本连接上的等待、取消入站执行并停止心跳。 |
 | `Session` | 黑板、执行器、Controller、远端代理、下一个 CallId、当前 Connection 和恢复期限 | 首次握手按 Kind 创建。恢复时保留原 Session 及业务状态，只替换当前 Connection。 |
 | `RpcServer` / `RpcClient<TSession>` | 服务端持有 Kind 工厂表、会话与恢复凭据的映射；客户端持有拨号和重试状态 | 端点负责握手、接入或恢复会话。`Stop` 停止本次运行，`Dispose` 永久释放端点。 |
-| `RpcNetworkManager` | 自己创建的端点以及 Unity 主线程队列 | 在 Unity 生命周期内按帧预算交付事件和主线程调用。禁用、退出播放或重载时关闭托管端点；直接构造的端点由创建者释放。 |
+| `TcpRpcServerHost` | 本组件创建的监听端点 | 场景禁用或销毁时释放所持服务端。 |
+| `RpcUnityDispatcher` | 主线程队列和 Unity 托管的端点 | 按帧预算交付网络事件和主线程调用，在退出播放或重载时关闭端点。独立客户端在 Unity 主线程构造时自动登记。 |
 
 Connection 收到 `SessionOpen` 后，通过握手回调告知端点本次意图：空凭据申请新会话，携带凭据则请求恢复。由持有工厂表和凭据表的 RpcServer 校验 Kind、凭据、会话状态及是否已有恢复尝试，再决定创建、接回或拒绝。握手和业务收包沿用同一个读循环。
 
@@ -32,7 +35,7 @@ Connection 收到 `SessionOpen` 后，通过握手回调告知端点本次意图
 | 本端发起 | Session 分配 CallId → 当前 Connection 登记等待项 → 发送请求 → 收到响应后按 CallId 完成等待项。本地取消和连接关闭也在这里结束等待。 |
 | 对端发起 | 收到请求 → 接收请求的 Connection 建立取消作用域 → 根据 MethodId 解码参数并启动 Controller → 沿收到请求时的 Connection 发送响应。收到取消帧时通知对应的执行。 |
 
-**以示例中的登录为例。** 服务端处理 `LoginAsync` 期间，会通过同一条连接反向调用客户端的 `WelcomeAsync`。读循环交付登录请求后必须能够继续收包，否则欢迎调用的响应无法被读取，登录也无法完成。标记为主线程执行的方法在后台解码参数后入队，队列负责启动业务代码，读循环可以继续处理响应、取消与心跳。[登录示例](../Samples~/BidirectionalSession/Server/AccountController.cs) · [主线程队列](../Runtime/Unity/RpcNetworkManager.cs)
+**以示例中的登录为例。** 服务端处理 `LoginAsync` 期间，会通过同一条连接反向调用客户端的 `WelcomeAsync`。读循环交付登录请求后必须能够继续收包，否则欢迎调用的响应无法被读取，登录也无法完成。标记为主线程执行的方法在后台解码参数后入队，队列负责启动业务代码，读循环可以继续处理响应、取消与心跳。[登录示例](../Samples~/BidirectionalSession/Server/AccountController.cs) · [主线程队列](../Runtime/Unity/RpcUnityDispatcher.cs)
 
 ## 断线、恢复与关闭
 
@@ -42,11 +45,11 @@ TCP 接通时只建立物理连接并开始握手。服务端收到并解析 `Se
 
 | 握手场景 | 服务端 | 客户端 |
 |---|---|---|
-| 首次连接 | 收到无凭据的 `SessionOpen`，确认 Kind 已注册后，构造对应的 `XXSession` 并发送 `SessionReady`。 | 收到并校验 `SessionReady` 后才构造本地 `XXSession`。 |
+| 首次连接 | 收到无凭据的 `SessionOpen`，确认 Kind 已注册后，构造对应的 `XXSession` 并发送 `SessionReady`。 | 使用 `session.ConnectAsync` 时绑定业务预先创建的实例；使用端点工厂时，在收到 `SessionReady` 后创建本地实例。 |
 | 原客户端自动重连 | 校验 Kind 和凭据，取回挂起的原 Session 并绑定新连接。 | 收到 `SessionReady` 后将新连接绑定到原 Session。两端业务 Session 的构造次数均保持不变。 |
 | 新客户端实例携带旧凭据接回 | 恢复凭据对应的原 Session。 | 新客户端没有本地旧实例，收到有效的 `SessionReady` 后才构造本地 Session。 |
 
-握手阶段收到 `ResumeBusy` 或 `ResumeRejected` 时，本次尝试不会触发业务 Session 构造。验收时可在工厂中计数：同一客户端首次连接成功后，两端计数各为 1；自动重连成功后仍各为 1，且两端各自持有原实例。[服务端处理 SessionOpen](../Runtime/Scripts/Session/RpcServer.cs) · [客户端处理 SessionReady](../Runtime/Scripts/Tcp/RpcClient.cs)
+握手阶段收到 `ResumeBusy` 或 `ResumeRejected` 时，本次尝试不会触发业务 Session 构造。验收时可在工厂中计数：同一客户端首次连接成功后，两端计数各为 1；自动重连成功后仍各为 1，且两端各自持有原实例。[服务端处理 SessionOpen](../Runtime/Scripts/Session/RpcServer.cs) · [客户端处理 SessionReady](../Runtime/Scripts/Session/RpcClient.cs)
 
 ### 接管时序
 
@@ -66,7 +69,7 @@ TCP 接通时只建立物理连接并开始握手。服务端收到并解析 `Se
 
 ### 当前实现
 
-ControllerRpcGenerator 的源码、Analyzer DLL、构建脚本及配套说明随 Rpc.Transport 发布。Session 工厂、远端代理、MethodId、入站分发和 MemoryPack DTO 共同服务于网络调用。生成器继续在一次编译中生成 DTO 并调用 MemoryPack 生成逻辑。接口端 DTO 归契约接口，接收端 DTO 归 Controller，业务侧的 `partial` 继续承载生成成员。
+ControllerRpcGenerator 的源码、Analyzer DLL、构建脚本及配套说明随 Rpc.Transport 发布。Session 构造函数、远端代理、MethodId、入站分发和 MemoryPack DTO 共同服务于网络调用。生成器继续在一次编译中生成 DTO 并调用 MemoryPack 生成逻辑。收发端复用契约接口上的 DTO，入站分发归 Controller，业务侧的 `partial` 继续承载生成成员。
 
 `Rpc.Executor` 持有 `ControllerBase`、本地工厂注册和 `Local<T>()`。`Rpc.Console` 使用本地执行器，并持有自己的命令生成器。生成的 `RegisterRpc` 可以调用 Executor 注册工厂，同时由 Transport 登记 MethodId 路由。这两次注册分别按 Controller 类型和协议方法编号查询。
 
@@ -74,9 +77,9 @@ ControllerRpcGenerator 的源码、Analyzer DLL、构建脚本及配套说明随
 
 **本地调用。** `session.Local<UserController>().Login(user, password)` 先通过工厂取得当前 Session 的 Controller 实例，随后由 C# 直接调用手写的 `Login`。普通 `executor.Local<T>()` 也遵循这个约定。`ControllerBase` 和 `LocalExecutor` 只负责本地 Controller 的类型与实例获取。方法描述、按 MethodId 查表和参数解码均属于 Transport。
 
-**远端调用。** `session.Remote<IUserApi>().Login(user, password)` 由 Transport 生成的契约代理封包。接收端仅为具体 `RpcControllerBase` 派生类中标记了 `[RpcMethod]` 的方法生成描述符。字段与分发方法都放进所属 Controller 的部分声明，普通本地方法仍可直接调用。
+**远端调用。** `session.Remote<IUserApi>().Login(user, password)` 由 Transport 生成的契约代理封包。接收端根据具体 Controller 实现的 `[RpcInterface]` 接口生成方法描述符。字段与分发方法都放进所属 Controller 的部分声明，普通本地方法仍可直接调用。
 
-以下是目标生成形态的节选。假设 `UserController.Login` 标记了 `[RpcMethod]` 并采用默认后台分发，`LoginMethodId` 表示生成器按完整协议签名计算的常量。
+以下是目标生成形态的节选。假设 `UserController.Login` 实现了 `IUserApi.Login` 并采用默认后台分发，`LoginMethodId` 表示生成器按完整协议签名计算的常量。
 
 ```csharp
 partial class UserController

@@ -3,8 +3,7 @@
 namespace VoyageForge.Rpc.Transport
 {
     /// <summary>
-    /// 方法级 RPC 标记：显式声明方法参与 RPC，并可自定义方法名。
-    /// 继承 RpcControllerBase 的类，其业务方法必须标注本特性才会被源生成器识别。
+    /// 可选的接口方法配置，用于指定协议方法名或要求主线程分发。
     /// </summary>
     [AttributeUsage(AttributeTargets.Method, AllowMultiple = false, Inherited = true)]
     public sealed class RpcMethodAttribute : Attribute

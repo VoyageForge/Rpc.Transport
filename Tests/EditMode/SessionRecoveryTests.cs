@@ -1,5 +1,6 @@
 using System;
 using System.Diagnostics;
+using System.Collections.Generic;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
@@ -15,10 +16,170 @@ namespace VoyageForge.Rpc.Transport.Tests
     {
         private sealed class Peer : Session
         {
+            public override string SessionKind => "game";
+
             public Peer(RpcControllerRegistry routes = null) : base(routes)
             {
                 RegisterRemote<Func<Task<int>>>(() => InvokeAsync<int>(7, Array.Empty<byte>()));
             }
+        }
+
+        [TestCase(false)]
+        [TestCase(true)]
+        public void 主动连接的原实例手动恢复且两端均可确认关闭(bool serverCloses)
+        {
+            using var server = new TcpServer();
+            server.RegisterSession("game", () => new Peer());
+            var address = server.Start(Loopback);
+            using var local = new Peer();
+            var connect = local.ConnectAsync(address);
+            Until(() => connect.IsCompleted && server.Sessions.Count == 1, server.Poll);
+            connect.GetAwaiter().GetResult();
+            var remote = server.Sessions[0];
+            var suspended = new TaskCompletionSource<bool>();
+            var resumed = new TaskCompletionSource<bool>();
+            local.Suspended += () => suspended.TrySetResult(true);
+            local.Resumed += () => resumed.TrySetResult(true);
+            local.Blackboard["name"] = "demo";
+            Assert.IsFalse(local.AutoReconnect);
+            local.Suspend();
+            Until(() => remote.IsSuspended && suspended.Task.IsCompleted, server.Poll);
+            Assert.IsTrue(local.IsSuspended);
+            var resume = local.ReconnectAsync();
+            Until(() => resume.IsCompleted && remote.IsConnected, server.Poll);
+            resume.GetAwaiter().GetResult();
+            Assert.AreSame(remote, server.Sessions[0]);
+            Assert.IsTrue(resumed.Task.IsCompleted);
+            Assert.AreEqual("demo", local.Blackboard["name"]);
+            local.AutoReconnect = true;
+            var close = (serverCloses ? remote : local).CloseAsync();
+            Until(() => close.IsCompleted && local.Closed.IsCompleted && server.Sessions.Count == 0, server.Poll);
+            Assert.IsTrue(close.GetAwaiter().GetResult());
+            Assert.IsTrue(remote.Closed.IsCompleted);
+            Assert.IsFalse(local.IsSuspended);
+            Assert.IsNull(local.ReconnectKey);
+        }
+
+        [Test]
+        public void 关闭确认超时仍释放挂起写入且重复关闭共用一次握手()
+        {
+            using var local = new Peer();
+            using var silent = new HandshakeConnection();
+            local.Attach(silent);
+            var close = local.CloseAsync();
+            Assert.AreSame(close, local.CloseAsync());
+            Assert.AreEqual((byte)CmdOp.SessionClose, silent.Reply[0]);
+            Assert.IsTrue(close.Wait(4000));
+            Assert.IsFalse(close.Result);
+            Assert.IsTrue(silent.IsClosed);
+            Assert.IsTrue(local.Closed.IsCompleted);
+        }
+
+        [Test]
+        public void 首次握手失败后同一实例可以再次拨号()
+        {
+            using var server = new TcpServer();
+            var address = server.Start(Loopback);
+            using var local = new Peer();
+            var failed = local.ConnectAsync(address);
+            Until(() => failed.IsCompleted, server.Poll);
+            Assert.IsInstanceOf<IOException>(failed.Exception.GetBaseException());
+            Assert.IsFalse(local.Closed.IsCompleted);
+            server.RegisterSession("game", () => new Peer());
+            var connected = local.ConnectAsync(address);
+            Until(() => connected.IsCompleted && server.Sessions.Count == 1, server.Poll);
+            connected.GetAwaiter().GetResult();
+            Assert.IsTrue(local.IsConnected);
+        }
+
+        private sealed class LifecyclePeer : Session
+        {
+            internal readonly List<string> Calls = new List<string>();
+            internal LifecyclePeer() : base(null)
+            {
+                Connected += () => Calls.Add("connected");
+                Suspended += () => Calls.Add("suspended");
+                Reconnecting += () => Calls.Add("reconnecting");
+                ReconnectFailed += _ => Calls.Add("failed");
+                Resumed += () => Calls.Add("resumed");
+                Terminated += reason => Calls.Add(reason);
+            }
+
+            protected override void OnConnected() => Calls.Add("OnConnected");
+            protected override void OnSuspended() => Calls.Add(LastSuspensionReason);
+            protected override void OnReconnecting() => Calls.Add("OnReconnecting");
+            protected override void OnReconnectFailed(Exception error) => Calls.Add("OnReconnectFailed");
+            protected override void OnResumed() => Calls.Add("OnResumed");
+            protected override void OnClosed(string reason) => Calls.Add("OnClosed");
+        }
+
+        [Test]
+        public void 直接接管连接同样通知就绪且重复释放只通知一次()
+        {
+            using var local = new LifecyclePeer();
+            using var wire = new HandshakeConnection();
+            wire.Written.SetResult(true);
+            local.Attach(wire);
+            local.Dispose();
+            local.Dispose();
+            CollectionAssert.AreEqual(new[] { "OnConnected", "connected", "OnClosed", "CONNECTION_CLOSED" }, local.Calls);
+        }
+
+        [Test]
+        public void 就绪事件中停止端点会先完成就绪通知再交付终态()
+        {
+            using var server = new TcpServer();
+            server.RegisterSession("game", () => new Peer());
+            using var local = new LifecyclePeer();
+            using var client = new TcpRpcClient<LifecyclePeer>("game", () => local);
+            local.Connected += client.Stop;
+            local.Connected += () => local.Calls.Add("lastConnectedListener");
+            client.Start(server.Start(Loopback));
+            Until(() => local.Closed.IsCompleted, () => { server.Poll(); client.Poll(); });
+            CollectionAssert.AreEqual(new[] { "OnConnected", "connected", "lastConnectedListener",
+                "OnClosed", "CONNECTION_CLOSED" }, local.Calls);
+        }
+
+        [TestCase(false)]
+        [TestCase(true)]
+        public void 手动和自动恢复按顺序交付钩子与事件且停止只通知一次(bool automatic)
+        {
+            using var server = new TcpServer();
+            server.RegisterSession("game", () => new Peer());
+            using var local = new LifecyclePeer { AutoReconnect = automatic };
+            using var client = new TcpRpcClient<LifecyclePeer>("game", () => local);
+            void Poll() { server.Poll(); client.Poll(); }
+            client.Start(server.Start(Loopback));
+            Until(() => client.CurrentSession != null && server.Sessions.Count == 1, Poll);
+            local.Suspend();
+            Until(() => server.Sessions[0].IsSuspended, server.Poll);
+            var resume = automatic ? Task.CompletedTask : local.ReconnectAsync();
+            Until(() => resume.IsCompleted && local.IsConnected && local.Calls.Contains("resumed"), Poll);
+            resume.GetAwaiter().GetResult();
+            client.Stop();
+            client.Stop();
+            CollectionAssert.AreEqual(new[] { "OnConnected", "connected", "CONNECTION_LOST", "suspended",
+                "OnReconnecting", "reconnecting", "OnResumed", "resumed", "OnClosed", "CONNECTION_CLOSED" }, local.Calls);
+        }
+
+        [Test]
+        public void 恢复凭据被拒先通知本次失败再交付终态()
+        {
+            using var server = new TcpServer();
+            server.RegisterSession("game", () => new Peer());
+            using var local = new LifecyclePeer();
+            using var client = new TcpRpcClient<LifecyclePeer>("game", () => local);
+            void Poll() { server.Poll(); client.Poll(); }
+            client.Start(server.Start(Loopback));
+            Until(() => client.CurrentSession != null && server.Sessions.Count == 1, Poll);
+            local.Suspend();
+            Until(() => server.Sessions[0].IsSuspended, server.Poll);
+            server.Sessions[0].Dispose();
+            var resume = local.ReconnectAsync();
+            Until(() => resume.IsCompleted && local.Calls.Contains("RESUME_REJECTED"), Poll);
+            Assert.IsTrue(resume.IsFaulted);
+            CollectionAssert.AreEqual(new[] { "OnConnected", "connected", "CONNECTION_LOST", "suspended",
+                "OnReconnecting", "reconnecting", "OnReconnectFailed", "failed", "OnClosed", "RESUME_REJECTED" }, local.Calls);
         }
 
         private static byte[] OpenBody(byte[] ticket = null, string kind = "game") =>
@@ -35,6 +196,40 @@ namespace VoyageForge.Rpc.Transport.Tests
                 poll();
                 Thread.Sleep(1);
             }
+        }
+
+        [Test]
+        public void 服务端握手超时关闭未交付的连接()
+        {
+            using var server = new HandshakeServer();
+            Assert.AreEqual(15000, server.HandshakeTimeoutMilliseconds);
+            Assert.Throws<ArgumentOutOfRangeException>(() => server.HandshakeTimeoutMilliseconds = 0);
+            server.HandshakeTimeoutMilliseconds = 100;
+            using var silent = new HandshakeConnection();
+            server.Accept(silent);
+            server.HandshakeTimeoutMilliseconds = 60000;
+            Until(() => silent.IsClosed, server.Poll);
+            Assert.IsEmpty(server.Sessions);
+        }
+
+        [Test]
+        public void 客户端等不到握手应答按端点配置超时()
+        {
+            var listener = new TcpListener(Loopback);
+            listener.Start();
+            try
+            {
+                using var client = new TcpRpcClient<Peer>("game", () => new Peer())
+                {
+                    HandshakeTimeoutMilliseconds = 200
+                };
+                Exception failed = null;
+                client.Start((IPEndPoint)listener.LocalEndpoint, failed: error => failed = error);
+                Until(() => failed != null, client.Poll);
+                Assert.IsInstanceOf<TimeoutException>(failed);
+                Assert.IsNull(client.CurrentSession);
+            }
+            finally { listener.Stop(); }
         }
 
         [Test]
@@ -96,7 +291,7 @@ namespace VoyageForge.Rpc.Transport.Tests
             server.Connected += peer => original = peer;
             server.Resumed += peer => resumed = peer;
             string key;
-            using (var first = new RpcClient<Peer>("game", () => new Peer()))
+            using (var first = new TcpRpcClient<Peer>("game", () => new Peer()))
             {
                 first.Start("127.0.0.1", address.Port, completed: peer => clientSession = peer);
                 Until(() => original != null && clientSession != null, () =>
@@ -106,10 +301,11 @@ namespace VoyageForge.Rpc.Transport.Tests
                 });
                 key = clientSession.ReconnectKey;
                 Assert.IsNotEmpty(key);
+                clientSession.Suspend();
             }
 
             Until(() => original.IsSuspended, server.Poll);
-            using var next = new RpcClient<Peer>("game", () => new Peer());
+            using var next = new TcpRpcClient<Peer>("game", () => new Peer());
             Session newClient = null;
             next.Start("127.0.0.1", address.Port, key, peer => newClient = peer);
             Until(() => resumed != null && newClient != null, () =>
@@ -139,7 +335,7 @@ namespace VoyageForge.Rpc.Transport.Tests
             });
             using var server = new TcpServer();
             server.RegisterSession("game", () => new Peer(routes));
-            using var client = new RpcClient<Peer>("game", () => new Peer());
+            using var client = new TcpRpcClient<Peer>("game", () => new Peer());
             Session inbound = null, outbound = null;
             int opens = 0, resumes = 0, suspends = 0;
             server.Connected += peer =>
@@ -181,6 +377,7 @@ namespace VoyageForge.Rpc.Transport.Tests
             try
             {
                 Until(() => Volatile.Read(ref calls) == 1, Poll);
+                outbound.AutoReconnect = true;
                 outbound.Suspend();
                 Assert.IsTrue(outbound.IsSuspended);
                 Assert.Throws<IOException>(() => proxy().GetAwaiter().GetResult());
@@ -213,7 +410,7 @@ namespace VoyageForge.Rpc.Transport.Tests
         {
             using var server = new TcpServer(180);
             server.RegisterSession("game", () => new Peer());
-            using var client = new RpcClient<Peer>("game", () => new Peer());
+            using var client = new TcpRpcClient<Peer>("game", () => new Peer());
             Session accepted = null, connected = null;
             int terminated = 0;
             server.Connected += peer => accepted = peer;
@@ -229,6 +426,7 @@ namespace VoyageForge.Rpc.Transport.Tests
                 server.Poll();
             });
             accepted.Blackboard["value"] = new object();
+            connected.Suspend();
             client.Dispose();
             Assert.AreEqual("CONNECTION_CLOSED", connected.Closed.Result);
             // 即使应用暂时停止轮询，保留期限也由单次定时器独立执行。
@@ -241,11 +439,11 @@ namespace VoyageForge.Rpc.Transport.Tests
         }
 
         [Test]
-        public void 服务端放弃会话后客户端收到拒绝并永久释放()
+        public void 服务端释放在线会话时通知客户端永久结束()
         {
             using var server = new TcpServer();
             server.RegisterSession("game", () => new Peer());
-            using var client = new RpcClient<Peer>("game", () => new Peer());
+            using var client = new TcpRpcClient<Peer>("game", () => new Peer());
             Session inbound = null, outbound = null;
             int opens = 0;
             server.Connected += peer =>
@@ -264,7 +462,7 @@ namespace VoyageForge.Rpc.Transport.Tests
             Until(() => inbound != null && outbound != null, Poll);
             inbound.Dispose();
             Until(() => outbound.Closed.IsCompleted, Poll);
-            Assert.AreEqual("RESUME_REJECTED", outbound.Closed.Result);
+            Assert.AreEqual("PEER_CLOSED", outbound.Closed.Result);
             Assert.AreEqual(1, opens);
         }
 
@@ -279,7 +477,7 @@ namespace VoyageForge.Rpc.Transport.Tests
             {
                 var address = (IPEndPoint)listener.LocalEndpoint;
                 var frames = new TcpFrameProtocol(1024);
-                using var client = new RpcClient<Peer>("game", () => new Peer());
+                using var client = new TcpRpcClient<Peer>("game", () => new Peer());
 
                 TcpClient Reply(CmdOp op, byte[] payload)
                 {
@@ -305,6 +503,7 @@ namespace VoyageForge.Rpc.Transport.Tests
                 using var initial = Reply(CmdOp.SessionReady, new byte[32]);
                 Until(() => client.CurrentSession != null, client.Poll);
                 var original = client.CurrentSession;
+                original.AutoReconnect = true;
                 original.Suspend();
                 bool busy = false;
                 client.Start(address.Address.ToString(), address.Port, original.ReconnectKey, failed: _ => busy = true);
@@ -509,7 +708,7 @@ namespace VoyageForge.Rpc.Transport.Tests
             });
             server.Resumed += _ => resumed++;
             var address = server.Start(Loopback);
-            using var initial = new RpcClient<Peer>("game", () => new Peer());
+            using var initial = new TcpRpcClient<Peer>("game", () => new Peer());
             initial.Start(address);
             Until(() => initial.CurrentSession != null && server.Sessions.Count == 1, () =>
             {
@@ -519,11 +718,12 @@ namespace VoyageForge.Rpc.Transport.Tests
             string key = initial.CurrentSession.ReconnectKey;
             var original = server.Sessions[0];
             original.Blackboard["value"] = 42;
+            initial.CurrentSession.Suspend();
             initial.Dispose();
             Until(() => original.IsSuspended, server.Poll);
 
-            using var left = new RpcClient<Peer>("game", () => new Peer());
-            using var right = new RpcClient<Peer>("game", () => new Peer());
+            using var left = new TcpRpcClient<Peer>("game", () => new Peer());
+            using var right = new TcpRpcClient<Peer>("game", () => new Peer());
 
             void Poll()
             {
@@ -534,7 +734,7 @@ namespace VoyageForge.Rpc.Transport.Tests
 
             int accepted = 0, refused = 0;
 
-            void Start(RpcClient<Peer> client) => client.Start(address.Address.ToString(), address.Port, key,
+            void Start(TcpRpcClient<Peer> client) => client.Start(address.Address.ToString(), address.Port, key,
                 _ => accepted++, error =>
                 {
                     StringAssert.Contains(nameof(CmdOp.ResumeBusy), error.Message);

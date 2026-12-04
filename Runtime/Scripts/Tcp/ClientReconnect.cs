@@ -14,6 +14,8 @@ namespace VoyageForge.Rpc.Transport.Tcp
         /// <summary>服务端首次握手签发的恢复凭据。</summary>
         internal byte[] Ticket { get; }
 
+        internal byte[] Hello { get; }
+
         /// <summary>上次成功连接的服务端地址，重试时复用。</summary>
         internal IPEndPoint Address { get; }
 
@@ -23,7 +25,7 @@ namespace VoyageForge.Rpc.Transport.Tcp
         private readonly Action<ClientReconnect<TSession>> _reconnect;
 
         /// <summary>正在进行的握手连接；完成后清空，避免并发恢复。</summary>
-        private TcpConnection _attempt;
+        private ConnectionBase _attempt;
         internal bool IsConnecting => _attempt != null;
 
         /// <summary>是否已向业务通知过挂起。</summary>
@@ -37,12 +39,13 @@ namespace VoyageForge.Rpc.Transport.Tcp
         private CancellationTokenSource _delay;
         private bool _disposed;
 
-        internal ClientReconnect(IPEndPoint address, byte[] ticket, CancellationToken runToken,
+        internal ClientReconnect(IPEndPoint address, byte[] ticket, byte[] hello, CancellationToken runToken,
             Action<Action, CancellationToken> post, Action<TSession> notifySuspended,
             Action<ClientReconnect<TSession>> reconnect)
         {
             Address = address;
             Ticket = ticket;
+            Hello = hello;
             _runToken = runToken;
             _post = post;
             _notifySuspended = notifySuspended;
@@ -53,18 +56,22 @@ namespace VoyageForge.Rpc.Transport.Tcp
         internal void OnSuspended()
         {
             if (_disposed || !Session.IsSuspended) return;
-            if (!_announced)
-            {
-                _announced = true;
-                _notifySuspended(Session);
-            }
+            AnnounceSuspension();
 
             // 回调可能已经停止端点或关闭会话，重试前重新检查状态。
-            if (!_disposed && Session.IsSuspended && !IsConnecting && _delay == null) _reconnect(this);
+            if (!_disposed && Session.AutoReconnect && Session.IsSuspended && !IsConnecting && _delay == null) _reconnect(this);
+        }
+
+        // 手动恢复可以早于排队的断开通知。两条路径均保证先公布本次挂起，且仅通知一次。
+        internal void AnnounceSuspension()
+        {
+            if (_announced) return;
+            _announced = true;
+            _notifySuspended(Session);
         }
 
         /// <summary>自动或手动恢复共用一个握手位置，显式拨号会取代排队中的重试。</summary>
-        internal void BeginAttempt(TcpConnection socket)
+        internal void BeginAttempt(ConnectionBase socket)
         {
             CancelDelay();
             _attempt = socket;
@@ -74,7 +81,7 @@ namespace VoyageForge.Rpc.Transport.Tcp
         internal void RetryAfterFailure()
         {
             _attempt = null;
-            if (_disposed || !Session.IsSuspended) return;
+            if (_disposed || !Session.AutoReconnect || !Session.IsSuspended) return;
             CancelDelay();
             _delay = CancellationTokenSource.CreateLinkedTokenSource(_runToken);
             _ = WaitToRetryAsync(_retryDelayMs, _delay.Token);

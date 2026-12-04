@@ -11,11 +11,11 @@ namespace VoyageForge.Rpc.CodeGen
 {
     public sealed partial class RpcPartialEmitter
     {
-        private const string ContractAttr = "VoyageForge.Rpc.Transport.RpcContractAttribute";
+        private const string ContractAttr = "VoyageForge.Rpc.Transport.RpcInterfaceAttribute";
         private const string SessionAttr = "VoyageForge.Rpc.Transport.RpcSessionAttribute";
         private const string ApiAttr = "VoyageForge.Rpc.Transport.RpcApiAttribute";
         private const string RpcMethodAttr = "VoyageForge.Rpc.Transport.RpcMethodAttribute";
-        private const string RpcControllerAttr = "VoyageForge.Rpc.Transport.RpcControllerAttribute";
+        private const string MainThreadBase = "VoyageForge.Rpc.Transport.MainThreadRpcControllerBase";
         private const string ControllerBase = "VoyageForge.Rpc.Transport.RpcControllerBase";
         private const string CancellationTokenName = "System.Threading.CancellationToken";
         private static readonly SymbolDisplayFormat Fqn = SymbolDisplayFormat.FullyQualifiedFormat;

@@ -9,7 +9,7 @@ using VoyageForge.Rpc.Transport.Tcp;
 namespace VoyageForge.Rpc.Transport
 {
     /// <summary>可接管消息连接的双向 RPC Session。网络路由只使用 MethodId，业务 Payload 使用 MemoryPack。</summary>
-    public abstract class Session : IDisposable
+    public abstract partial class Session : IDisposable
     {
         /// <summary>
         /// 会话连接状态变化的内部通知。
@@ -86,6 +86,12 @@ namespace VoyageForge.Rpc.Transport
             return controller;
         }
 
+        // 普通 Session 使用空介绍；泛型 Session 按注册类型读取业务正文。
+        internal virtual void ReceiveHello(ReadOnlySpan<byte> payload, bool resume)
+        {
+            if (!payload.IsEmpty) throw new InvalidDataException("此会话未声明 Hello 类型。");
+        }
+
         /// <summary>固定本会话的分发表和帧大小上限。调用 Attach 后开始收包和心跳。</summary>
         protected Session(RpcControllerRegistry registry, int maxFrameBytes = DefaultMaxFrameBytes)
         {
@@ -104,7 +110,7 @@ namespace VoyageForge.Rpc.Transport
         {
             get
             {
-                lock (_connectionGate) return _connection?.IsClosed == false ? _connection : null;
+                lock (_connectionGate) return !_closing && _connection?.IsClosed == false ? _connection : null;
             }
         }
 
@@ -158,7 +164,7 @@ namespace VoyageForge.Rpc.Transport
             if (descriptor.RunOnMainThread)
             {
                 // 标记为主线程的方法：后台只负责解码参数，真正的 Controller 调用
-                // 交给宿主（RpcNetworkManager）在主线程执行，避免直接碰 Unity API。
+                // 交给宿主（RpcUnityDispatcher）在主线程执行，避免直接碰 Unity API。
                 var invoke = descriptor.PrepareMainThreadCall(this, request, ct);
                 return (true, await DispatchOnMainThread(invoke, ct).ConfigureAwait(false));
             }
@@ -177,7 +183,11 @@ namespace VoyageForge.Rpc.Transport
         }
 
         /// <summary>接管一条消息连接，启动 RPC 收发与心跳。</summary>
-        public void Attach(ConnectionBase connection) => Attach(connection, 0, false);
+        public void Attach(ConnectionBase connection)
+        {
+            Attach(connection, 0, false);
+            NotifyConnected();
+        }
 
         /// <summary>端点在发送确认前检查会话是否可接入，期间保留原恢复期限。</summary>
         internal void ValidateAttach(bool resume)
@@ -188,7 +198,7 @@ namespace VoyageForge.Rpc.Transport
         // 调用方持有会话锁。确认前与实际接入时都要检查，以覆盖写确认期间到期的情况。
         private (int Idle, int Timeout) CheckAttachState(bool resume)
         {
-            if (_disposed) throw new ObjectDisposedException(GetType().Name);
+            if (_disposed || _closing) throw new ObjectDisposedException(GetType().Name);
             if (_connection != null || resume != (_expiry != null))
                 throw new InvalidOperationException("会话状态不允许接入该连接。");
             if (resume && System.Diagnostics.Stopwatch.GetTimestamp() >= _expiresAt)
@@ -197,7 +207,7 @@ namespace VoyageForge.Rpc.Transport
                 throw new InvalidOperationException("会话恢复窗口已结束。");
             }
             if (_registry.RequiresMainThread && DispatchOnMainThread == null)
-                throw new InvalidOperationException("主线程 RPC 需要通过 RpcNetworkManager 创建端点。");
+                throw new InvalidOperationException("主线程 RPC 需要将端点接入 Unity 主线程派发器。");
             int idle = HeartbeatIdleMilliseconds;
             int timeout = HeartbeatTimeoutMilliseconds;
             if (idle <= 0 || timeout <= 0)
@@ -226,6 +236,7 @@ namespace VoyageForge.Rpc.Transport
                     throw;
                 }
 
+                hostDeliversClose = retentionMs > 0;
                 _retentionMs = retentionMs;
                 _expiry?.Dispose();
                 _expiry = null;
@@ -238,7 +249,7 @@ namespace VoyageForge.Rpc.Transport
             ConnectionBase connection;
             lock (_connectionGate)
             {
-                if (_disposed) throw new ObjectDisposedException(GetType().Name);
+                if (_disposed || _closing) throw new ObjectDisposedException(GetType().Name);
                 if (_retentionMs == 0) throw new InvalidOperationException("当前会话未启用恢复。");
                 connection = _connection;
             }
@@ -254,6 +265,11 @@ namespace VoyageForge.Rpc.Transport
             lock (_connectionGate)
             {
                 if (_connection != connection) return;
+                if (_closing)
+                {
+                    Terminate(_peerClosing ? "PEER_CLOSED" : "CONNECTION_CLOSED");
+                    return;
+                }
                 _connection = null;
                 // 候选连接在激活期间同步关闭时，原恢复定时器仍然有效。
                 if (_expiry != null) return;
@@ -264,6 +280,7 @@ namespace VoyageForge.Rpc.Transport
                 }
                 else
                 {
+                    LastSuspensionReason = reason;
                     Timer timer = null;
                     timer = new Timer(_ =>
                     {
@@ -280,10 +297,25 @@ namespace VoyageForge.Rpc.Transport
             }
 
             StateChanged?.Invoke();
+            if (Closed.IsCompleted) DeliverUnhostedClose();
         }
 
         /// <summary>永久释放会话与恢复定时器。主动释放后不能再接入新套接字。</summary>
-        public void Dispose() => Terminate("CONNECTION_CLOSED");
+        public void Dispose()
+        {
+            // Unity 同步卸载时仅给已连接的传输一个很短的发包窗口，不依赖主线程派发。
+            Task<bool> sent = null;
+            lock (_connectionGate)
+            {
+                if (!_disposed && !_closing && _connection != null)
+                {
+                    _closing = true;
+                    sent = SendControlAsync(_connection, CmdOp.SessionClose);
+                }
+            }
+            sent?.Wait(100);
+            Terminate("CONNECTION_CLOSED");
+        }
 
         internal void Terminate(string reason)
         {
@@ -292,20 +324,23 @@ namespace VoyageForge.Rpc.Transport
             {
                 if (_disposed) return;
                 _disposed = true;
+                _acknowledged?.TrySetResult(false);
+                ResumeClient = null;
                 ReconnectKey = null;
                 _expiry?.Dispose();
                 _expiry = null;
                 connection = _connection;
                 _connection = null;
+                // 一次发布完整的逻辑终态，避免另一个 Stop 看到已释放标记却仍在等待 Closed。
+                if (_retentionMs > 0) Blackboard.Clear();
+                _closed.TrySetResult(reason);
             }
 
-            // 先关闭物理连接（取消在途读写），再清理业务状态并唤醒 Closed 等待者。
+            // 传输关闭会触发外部回调，放在会话锁外执行。
             connection?.Close(reason);
-            // 外部可能仍持有旧代理；永久结束后解除可恢复会话对业务状态的引用。
-            if (_retentionMs > 0) Blackboard.Clear();
-            _closed.TrySetResult(reason);
             StateChanged?.Invoke();
             StateChanged = null;
+            DeliverUnhostedClose();
         }
     }
 }

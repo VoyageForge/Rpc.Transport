@@ -8,6 +8,22 @@ namespace VoyageForge.Rpc.Transport
     /// <summary>统一在宿主线程派发事件，跟踪并释放握手中的连接。</summary>
     public abstract class RpcPeer<TSession> : IDisposable where TSession : Session
     {
+        /// <summary>每个握手等待阶段默认允许 15 秒。</summary>
+        public const int DefaultHandshakeTimeoutMilliseconds = 15000;
+
+        private int handshakeTimeoutMilliseconds = DefaultHandshakeTimeoutMilliseconds;
+
+        /// <summary>每次开始等待握手时读取，单位毫秒。已开始的等待沿用原期限。</summary>
+        public int HandshakeTimeoutMilliseconds
+        {
+            get => handshakeTimeoutMilliseconds;
+            set
+            {
+                if (value <= 0) throw new ArgumentOutOfRangeException(nameof(value), "握手超时必须大于零。");
+                handshakeTimeoutMilliseconds = value;
+            }
+        }
+
         /// <summary>由 Unity 端点注入的主线程调度入口；纯服务器端点留空，事件改由 Poll 交付。</summary>
         internal Func<Func<Task<byte[]>>, CancellationToken, Task<byte[]>> DispatchOnMainThread { get; set; }
 
@@ -60,13 +76,25 @@ namespace VoyageForge.Rpc.Transport
         public event Action<TSession> Resumed;
 
         /// <summary>通知订阅方“会话已建立”，由派生端点在握手确认后调用。</summary>
-        protected void NotifyConnected(TSession session) => Connected?.Invoke(session);
+        protected void NotifyConnected(TSession session)
+        {
+            session.NotifyConnected();
+            if (!session.Closed.IsCompleted) Connected?.Invoke(session);
+        }
 
         /// <summary>通知订阅方“会话转入挂起”，由派生端点在断线后调用。</summary>
-        protected void NotifySuspended(TSession session) => Suspended?.Invoke(session);
+        protected void NotifySuspended(TSession session)
+        {
+            session.NotifySuspended();
+            Suspended?.Invoke(session);
+        }
 
         /// <summary>通知订阅方“会话已恢复”，由派生端点在恢复握手确认后调用。</summary>
-        protected void NotifyResumed(TSession session) => Resumed?.Invoke(session);
+        protected void NotifyResumed(TSession session)
+        {
+            session.NotifyResumed();
+            Resumed?.Invoke(session);
+        }
 
         /// <summary>把异常交给 Error 订阅方；没有订阅者时静默丢弃。</summary>
         protected void ReportError(Exception error) => Error?.Invoke(error);
@@ -93,10 +121,10 @@ namespace VoyageForge.Rpc.Transport
             retentionMs = retentionMilliseconds;
         }
         /// <summary>端点在宿主线程交付已完成的网络操作。交付前负责 socket 的超时、异常和退出清理。</summary>
-        private protected void WaitForSocket(IDisposable socket, Task work, Action success, Action<Exception> failure, int timeoutMs = 5000)
+        private protected void WaitForSocket(IDisposable socket, Task work, Action success, Action<Exception> failure)
         {
             pendingSockets.Add(socket);
-            EnqueueCompletion(work, timeoutMs, () =>
+            EnqueueCompletion(work, HandshakeTimeoutMilliseconds, () =>
             {
                 pendingSockets.Remove(socket);
                 success();
@@ -180,6 +208,7 @@ namespace VoyageForge.Rpc.Transport
                     if (!sessions.Remove(session)) return;
                     session.StateChanged -= Changed;
                     Forget(session);
+                    session.NotifyClosed();
                     Disconnected?.Invoke(session, session.Closed.Result);
                 }
                 else if (session.IsSuspended) HandleSuspension(session);
@@ -226,10 +255,13 @@ namespace VoyageForge.Rpc.Transport
             if (!disposed) runLifetime = new CancellationTokenSource();
             StopCore();
             foreach (var socket in pendingSockets) socket.Dispose();
-            foreach (var session in sessions) session.Dispose();
+            var closingSessions = sessions.ToArray();
+            foreach (var session in closingSessions) session.Dispose();
             pendingSockets.Clear();
             sessions.Clear();
             lock (ready) ready.Clear();
+            // Stop 会撤销队列中待交付的事件，在退出宿主前补交永久关闭通知。
+            foreach (var session in closingSessions) session.NotifyClosed();
         }
 
         /// <summary>永久释放端点，解除宿主和事件订阅。释放后不能再次启动。</summary>

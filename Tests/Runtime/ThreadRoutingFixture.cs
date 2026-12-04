@@ -3,35 +3,49 @@ using System.Threading.Tasks;
 
 namespace VoyageForge.Rpc.Transport.Tests
 {
-    [RpcContract("ThreadProbe")]
+    [RpcInterface("ThreadProbe")]
     public partial interface IThreadProbeApi
     {
+        [RpcMethod(RunOnMainThread = true)]
         Task<string> EchoAsync(string value);
         Task<int> ThreadAsync();
+    }
 
+    [RpcInterface("ThreadProbe")]
+    public partial interface IMismatchedProbeApi
+    {
         // 协议名和参数完全相同，仅返回类型不同。
         [RpcMethod("EchoAsync")]
         Task<int> WrongResultAsync(string value);
     }
 
-    [RpcController("ThreadProbe")]
-    public sealed partial class ThreadProbeController : RpcControllerBase
+    public sealed partial class ThreadProbeController : RpcControllerBase, IThreadProbeApi
     {
-        [RpcMethod(RunOnMainThread = true)]
         public Task<string> EchoAsync(string value) =>
             Task.FromResult(value + Thread.CurrentThread.ManagedThreadId);
 
-        [RpcMethod]
         public Task<int> ThreadAsync() => Task.FromResult(Thread.CurrentThread.ManagedThreadId);
     }
 
-    [RpcController("AllForeground", RunOnMainThread = true)]
-    public sealed partial class ForegroundProbeController : RpcControllerBase
+    [RpcInterface("AllForeground")]
+    public partial interface IForegroundApi
     {
-        [RpcMethod]
+        Task<int> FrameAsync();
+        Task<int> ThreadAsync();
+    }
+
+    [RpcInterface("ThreadInfo")]
+    public partial interface IThreadInfoApi
+    {
+        Task<int> ThreadAsync();
+    }
+
+    public sealed partial class ForegroundProbeController : MainThreadRpcControllerBase, IForegroundApi, IThreadInfoApi
+    {
         public Task<int> FrameAsync() => Task.FromResult(UnityEngine.Time.frameCount);
 
-        [RpcMethod(RunOnMainThread = false)]
+        Task<int> IThreadInfoApi.ThreadAsync() => Task.FromResult(-1);
+
         public Task<int> ThreadAsync() => Task.FromResult(Thread.CurrentThread.ManagedThreadId);
     }
 
@@ -40,5 +54,7 @@ namespace VoyageForge.Rpc.Transport.Tests
     public sealed partial class RoutingServerSession : Session { }
 
     [RpcApi(typeof(IThreadProbeApi))]
+    [RpcApi(typeof(IMismatchedProbeApi))]
+    [RpcApi(typeof(IThreadInfoApi))]
     public sealed partial class RoutingClientSession : Session { }
 }

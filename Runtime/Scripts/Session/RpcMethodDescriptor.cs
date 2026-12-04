@@ -11,7 +11,7 @@ namespace VoyageForge.Rpc.Transport
         /// <summary>由协议名称和方法签名计算得到的 FNV-1a 64 位编号。</summary>
         public ulong MethodId { get; set; }
 
-        /// <summary>协议 Controller 名称，与调用方 RpcContract 的名称对应。</summary>
+        /// <summary>协议 Controller 名称，与调用方 RpcInterface 的名称对应。</summary>
         public string ControllerName { get; set; }
 
         /// <summary>协议方法名称，与调用方接口方法名或 RpcMethod 自定义名称对应。</summary>
@@ -40,7 +40,7 @@ namespace VoyageForge.Rpc.Transport
         /// <summary>由协议名称和方法签名计算得到的 FNV-1a 64 位编号。</summary>
         public ulong MethodId { get; set; }
 
-        /// <summary>协议 Controller 名称，与调用方 RpcContract 的名称对应。</summary>
+        /// <summary>协议 Controller 名称，与调用方 RpcInterface 的名称对应。</summary>
         public string ControllerName { get; set; }
 
         /// <summary>协议方法名称，与调用方接口方法名或 RpcMethod 自定义名称对应。</summary>

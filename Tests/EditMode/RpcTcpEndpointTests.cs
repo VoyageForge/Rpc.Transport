@@ -41,7 +41,7 @@ namespace VoyageForge.Rpc.Transport.Tests
         public void 停止后可用相同端口重新启动且旧握手不再交付()
         {
             using var server = new TcpServer();
-            using var client = new RpcClient<Peer>("game", () => new Peer());
+            using var client = new TcpRpcClient<Peer>("game", () => new Peer());
             int connected = 0;
             server.RegisterSession("game", () => new Peer());
             client.Connected += _ => connected++;
@@ -75,13 +75,13 @@ namespace VoyageForge.Rpc.Transport.Tests
         {
             using var server = new TcpServer(180);
             server.RegisterSession("game", () => new Peer());
-            using var client = new RpcClient<Peer>("game", () => new Peer());
-            using var second = new RpcClient<Peer>("game", () => new Peer());
+            using var client = new TcpRpcClient<Peer>("game", () => new Peer());
+            using var second = new TcpRpcClient<Peer>("game", () => new Peer());
             int owner = Thread.CurrentThread.ManagedThreadId;
             int accepted = 0, connected = 0, replies = 0, lost = 0, closed = 0;
             server.Connected += _ => accepted++;
             client.Connected += _ => connected++;
-            server.Disconnected += (_, reason) => { Assert.AreEqual("RESUME_EXPIRED", reason); lost++; };
+            server.Disconnected += (_, reason) => { Assert.AreEqual("PEER_CLOSED", reason); lost++; };
             client.Disconnected += (_, reason) => { Assert.AreEqual("CONNECTION_CLOSED", reason); closed++; };
             second.Connected += _ => connected++;
             second.Disconnected += (_, reason) => { Assert.AreEqual("CONNECTION_CLOSED", reason); closed++; };
@@ -104,7 +104,7 @@ namespace VoyageForge.Rpc.Transport.Tests
         [Test]
         public void RefusalAndCancelledCallDeliverOneFailureEach()
         {
-            using var client = new RpcClient<Peer>("game", () => new Peer());
+            using var client = new TcpRpcClient<Peer>("game", () => new Peer());
             var temp = new TcpListener(IPAddress.Loopback, 0);
             temp.Start();
             var address = (IPEndPoint)temp.LocalEndpoint;
@@ -123,7 +123,7 @@ namespace VoyageForge.Rpc.Transport.Tests
         [Test]
         public void DisposeDuringConnectDropsQueuedCallbacksAndReleasesListener()
         {
-            var endpoint = new RpcClient<Peer>("game", () => new Peer());
+            var endpoint = new TcpRpcClient<Peer>("game", () => new Peer());
             using var listener = new TcpServer();
             var address = listener.Start(new IPEndPoint(IPAddress.Loopback, 0));
             endpoint.Start(address, _ => Assert.Fail());

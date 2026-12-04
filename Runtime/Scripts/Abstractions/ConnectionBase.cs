@@ -77,7 +77,7 @@ namespace VoyageForge.Rpc.Transport
             try
             {
                 heartbeat.MarkFrameReceived();
-                _ = heartbeat.MonitorHeartbeatAsync(idle, timeout, Lifetime);
+                _ = Task.Run(() => heartbeat.MonitorHeartbeatAsync(idle, timeout, Lifetime));
                 StartReceiving();
             }
             catch
@@ -96,6 +96,12 @@ namespace VoyageForge.Rpc.Transport
             heartbeat.MarkFrameReceived();
             switch (op)
             {
+                case CmdOp.SessionClose:
+                case CmdOp.SessionClosed:
+                    if (!payload.IsEmpty) throw new InvalidDataException("关闭帧正文必须为空。");
+                    var owner = session;
+                    if (owner != null) await owner.ReceiveCloseAsync(this, op).ConfigureAwait(false);
+                    break;
                 case CmdOp.Ping:
                     await SessionHeartbeat.SendHeartbeatAsync(this, CmdOp.Pong).ConfigureAwait(false);
                     break;

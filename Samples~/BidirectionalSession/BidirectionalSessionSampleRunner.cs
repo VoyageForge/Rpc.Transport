@@ -1,3 +1,4 @@
+using VoyageForge.Rpc.Transport.Samples.BidirectionalSession.Shared;
 using System;
 using System.Net;
 using System.Threading;
@@ -12,29 +13,31 @@ namespace VoyageForge.Rpc.Transport.Samples.BidirectionalSession
     public sealed class BidirectionalSessionSampleRunner : MonoBehaviour
     {
         private TcpServer server;
-        private RpcClient<ClientSession> client;
+        private ClientSession client;
         private CancellationTokenSource timeout;
 
         /// <summary>创建监听端和连接端，在真实 TCP 会话上运行登录和查询示例。</summary>
-        private void OnEnable()
+        private async void OnEnable()
         {
-            timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            var run = timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
             try
             {
-                server = RpcNetworkManager.Instance.CreateServer();
+                server = TcpRpcServerHost.Instance.CreateServer();
 
-                client = DemoNetworkManager.CreateGameClient();
-                client.Error += Debug.LogException;
+                var session = client = new ClientSession();
                 server.Error += Debug.LogException;
                 var address = server.Start(new IPEndPoint(IPAddress.Loopback, 0));
-                client.Start(address, session => client.OnResult(SampleClient.RunAsync(session, timeout.Token),
-                    results =>
-                    {
-                        foreach (var result in results) Debug.Log("[BidirectionalSessionSample] " + result);
-                    }));
+                var token = timeout.Token;
+                await session.ConnectAsync(address, new ClientHello { DeviceId = SystemInfo.deviceUniqueIdentifier }, token);
+                token.ThrowIfCancellationRequested();
+                foreach (var result in await SampleClient.RunAsync(session, token))
+                    Debug.Log("[BidirectionalSessionSample] " + result);
+                await session.CloseAsync();
             }
+            catch (OperationCanceledException) { }
             catch (Exception error)
             {
+                if (timeout != run) return;
                 OnDisable();
                 Debug.LogException(error);
             }

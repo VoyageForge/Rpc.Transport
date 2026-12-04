@@ -13,7 +13,7 @@ namespace VoyageForge.Rpc.Transport
         public Type ContractType { get; }
 
         /// <summary>声明一个 Session API。</summary>
-        /// <param name="contractType">带 RpcContract 标记的接口类型。</param>
+        /// <param name="contractType">带 RpcInterface 标记的接口类型。</param>
         public RpcApiAttribute(Type contractType)
         {
             ContractType = contractType ?? throw new ArgumentNullException(nameof(contractType));

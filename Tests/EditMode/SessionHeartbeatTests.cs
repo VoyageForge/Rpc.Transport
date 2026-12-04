@@ -84,6 +84,8 @@ namespace VoyageForge.Rpc.Transport.Tests
                 Assert.IsTrue(session.Closed.IsCompleted);
                 Assert.AreEqual("CONNECTION_CLOSED", session.Closed.Result);
                 wire.ReadTimeout = 2000;
+                var close = new TcpFrameProtocol(1024).ReadFrameAsync(wire, default).GetAwaiter().GetResult();
+                Assert.AreEqual(CmdOp.SessionClose, close.Value.Op);
                 Assert.AreEqual(-1, wire.ReadByte());
             });
         }

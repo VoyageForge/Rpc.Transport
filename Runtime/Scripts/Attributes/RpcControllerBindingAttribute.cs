@@ -10,7 +10,7 @@ namespace VoyageForge.Rpc.Transport
         public Type ControllerType { get; }
 
         /// <summary>把一个 Controller 类型加入本端 Session 的入站路由。</summary>
-        /// <param name="controllerType">带 RpcController 标记的 Controller 类型。</param>
+        /// <param name="controllerType">实现 RPC 接口的具体 Controller 类型。</param>
         public RpcControllerBindingAttribute(Type controllerType) => ControllerType = controllerType;
     }
 }

@@ -1,0 +1,9 @@
+{
+  "name": "VoyageForge.Rpc.Transport.Samples.ChatRoom",
+  "references": [
+    "VoyageForge.Rpc.Transport",
+    "VoyageForge.Rpc.Transport.Unity",
+    "VoyageForge.Rpc.Executor"
+  ],
+  "autoReferenced": false
+}

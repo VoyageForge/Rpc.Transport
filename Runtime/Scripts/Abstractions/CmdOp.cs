@@ -28,6 +28,12 @@ namespace VoyageForge.Rpc.Transport
         ResumeRejected = 0x42,
 
         /// <summary>旧连接仍活跃或已有恢复请求在途，允许稍后再试。</summary>
-        ResumeBusy = 0x43
+        ResumeBusy = 0x43,
+
+        /// <summary>当前连接的一端主动终止逻辑会话，禁止恢复。</summary>
+        SessionClose = 0x44,
+
+        /// <summary>对端已接受关闭请求。关闭帧和确认帧的负载均为空。</summary>
+        SessionClosed = 0x45
     }
 }

@@ -25,6 +25,20 @@ namespace VoyageForge.Rpc.Transport.Tests
         }
 
         [Test]
+        public void 写出版本六并拒绝旧版帧()
+        {
+            var protocol = new TcpFrameProtocol(1024);
+            using var stream = new MemoryStream();
+            protocol.WriteFrameAsync(stream, CmdOp.Ping, null, default).GetAwaiter().GetResult();
+            var frame = stream.ToArray();
+            Assert.AreEqual(0, frame[2]);
+            Assert.AreEqual(6, frame[3]);
+            frame[3] = 5;
+            using var oldFrame = new MemoryStream(frame);
+            Assert.Throws<InvalidDataException>(() => protocol.ReadPacketAsync(oldFrame, default).GetAwaiter().GetResult());
+        }
+
+        [Test]
         public void PingPong允许空Payload()
         {
             var protocol = new TcpFrameProtocol(1024);

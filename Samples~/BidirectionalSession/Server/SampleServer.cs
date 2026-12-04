@@ -18,7 +18,9 @@ namespace VoyageForge.Rpc.Transport.Samples.BidirectionalSession.Server
             var socket = await listener.AcceptTcpClientAsync().ConfigureAwait(false);
             try
             {
-                return ServerSession.Create(socket);
+                var session = new ServerSession();
+                session.Attach(socket);
+                return session;
             }
             catch
             {

@@ -1,0 +1,12 @@
+<ui:UXML xmlns:ui="UnityEngine.UIElements">
+    <Style src="ChatRoom.uss" />
+    <ui:VisualElement class="shell">
+        <ui:VisualElement class="topbar">
+            <ui:Label text="聊天室" class="title" />
+            <ui:Label name="endpoint" class="address" />
+            <ui:Button name="add-client" text="＋ 新客户端" class="primary" />
+        </ui:VisualElement>
+        <ui:ScrollView name="tabs" mode="Horizontal" class="tabs" />
+        <ui:VisualElement name="pages" class="pages" />
+    </ui:VisualElement>
+</ui:UXML>

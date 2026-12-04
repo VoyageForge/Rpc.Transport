@@ -22,7 +22,8 @@ namespace VoyageForge.Rpc.CodeGen
 
             public void OnVisitSyntaxNode(SyntaxNode node)
             {
-                if (node is TypeDeclarationSyntax type && type.AttributeLists.Count != 0)
+                if (node is TypeDeclarationSyntax type && (type.AttributeLists.Count != 0 ||
+                    type is ClassDeclarationSyntax && type.BaseList != null))
                     Candidates.Add(type);
             }
         }

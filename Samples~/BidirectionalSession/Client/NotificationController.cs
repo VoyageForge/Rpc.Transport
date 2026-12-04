@@ -1,12 +1,11 @@
 using System.Threading;
 using System.Threading.Tasks;
+using VoyageForge.Rpc.Transport.Samples.BidirectionalSession.Shared;
 
 namespace VoyageForge.Rpc.Transport.Samples.BidirectionalSession.Client
 {
-    [RpcController("Notification")]
-    public partial class NotificationController : RpcControllerBase
+    public partial class NotificationController : RpcControllerBase, INotificationApi
     {
-        [RpcMethod]
         public Task WelcomeAsync(string message, CancellationToken ct)
         {
             ct.ThrowIfCancellationRequested();

@@ -20,7 +20,7 @@ namespace VoyageForge.Rpc.Transport
         private const ulong Prime = 1099511628211UL;
 
         /// <summary>按协议约定计算 MethodId。</summary>
-        /// <param name="controllerName">RpcContract / RpcController 声明的协议名称。</param>
+        /// <param name="controllerName">RpcInterface 声明的协议名称。</param>
         /// <param name="methodName">协议方法名称。</param>
         /// <param name="parameterTypeNames">业务参数的规范类型名，按声明顺序传入，不包含 CancellationToken。</param>
         /// <param name="returnTypeName">声明返回类型的规范名，例如 global::System.Threading.Tasks.Task&lt;string&gt;。</param>

@@ -18,7 +18,7 @@ namespace VoyageForge.Rpc.Transport.Tcp
         public const int HeaderLength = 9;
 
         /// <summary>当前协议版本（写入帧头，接收端不匹配直接拒绝）。</summary>
-        public const ushort CurrentVersion = 4;
+        public const ushort CurrentVersion = 6;
 
         /// <summary>帧起始魔数 0xAA55。</summary>
         public const ushort Magic = 0xAA55;

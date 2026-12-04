@@ -13,7 +13,13 @@
     <NoWarn>$(NoWarn);CS8618;CS8600;CS8602;CS8603;CS8604;CS8625;CS1591</NoWarn>
   </PropertyGroup>
   <ItemGroup>
-    <PackageReference Include="MemoryPack.Generator" Version="1.21.4" GeneratePathProperty="true" PrivateAssets="all" ExcludeAssets="analyzers" />
+    <!--
+      必须与 Unity 项目里 NuGetForUnity 安装的 MemoryPack 版本对齐。
+      分析器实现 MemoryPack.Generator 的 IGeneratorContext 接口，该接口在 1.22.0 中
+      新增了 IsNet10OrGreater 成员：若按 1.21.4 编译，Unity 里加载 1.22.0 的分析器时
+      会抛 TypeLoadException（"does not have an implementation"），表现为 RPC100 错误。
+    -->
+    <PackageReference Include="MemoryPack.Generator" Version="1.22.0" GeneratePathProperty="true" PrivateAssets="all" ExcludeAssets="analyzers" />
     <Reference Include="MemoryPack.Generator">
       <HintPath>$(PkgMemoryPack_Generator)/analyzers/dotnet/cs/MemoryPack.Generator.dll</HintPath>
       <Private>false</Private>

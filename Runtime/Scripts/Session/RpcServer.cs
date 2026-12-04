@@ -10,7 +10,7 @@ namespace VoyageForge.Rpc.Transport
     public abstract class RpcServer : RpcPeer<Session>
     {
         /// <summary>会话类型 → 创建工厂；首次接入时调用，恢复时不再调用。</summary>
-        private readonly Dictionary<string, Func<Session>> factories = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, (Func<Session> Create, byte[] Hello)> factories = new(StringComparer.Ordinal);
 
         /// <summary>恢复凭据（Base64）→ 会话记录；客户端携带凭据时据此找回旧会话。</summary>
         private readonly Dictionary<string, SavedSession> tickets = new();
@@ -34,7 +34,23 @@ namespace VoyageForge.Rpc.Transport
         {
             EnsureActive();
             SessionOpenRequest.ValidateKind(kind);
-            factories.Add(kind, create ?? throw new ArgumentNullException(nameof(create)));
+            factories.Add(kind, (create ?? throw new ArgumentNullException(nameof(create)), null));
+        }
+
+        public void RegisterSession<T>(string kind) where T : Session, new() =>
+            RegisterSession(kind, () => new T());
+
+        /// <summary>指定该 Kind 在 SessionReady 中返回的本端介绍，包括恢复应答。</summary>
+        public void RegisterSession<T, THello>(string kind, THello hello, Func<T> create = null)
+            where T : Session, new() where THello : Hello
+        {
+            EnsureActive();
+            SessionOpenRequest.ValidateKind(kind);
+            if (hello == null) throw new ArgumentNullException(nameof(hello));
+            var bytes = MemoryPack.MemoryPackSerializer.Serialize(hello);
+            if (bytes.Length + SessionOpenRequest.KeyBytes > SessionOpenRequest.MaxBytes)
+                throw new ArgumentException("握手应答过大。", nameof(hello));
+            factories.Add(kind, (create ?? (() => new T()), bytes));
         }
 
         /// <summary>同一逻辑会话在首次连接及以后各次恢复之间共享的服务端记录。</summary>
@@ -129,7 +145,7 @@ namespace VoyageForge.Rpc.Transport
             if (request.ReconnectKey == null)
             {
                 ConfirmServerSession(socket, new SavedSession { Kind = request.SessionKind, Ticket = NewTicket() },
-                    activated, false);
+                    activated, false, request.HelloPayload);
                 return;
             }
 
@@ -166,12 +182,12 @@ namespace VoyageForge.Rpc.Transport
                 return;
             }
 
-            ConfirmServerSession(socket, state, activated, resume: true);
+            ConfirmServerSession(socket, state, activated, true, request.HelloPayload);
         }
 
         /// <summary>预留接入位置，确认帧写完后再将连接装入已选定的会话并交付业务。</summary>
         private void ConfirmServerSession(ConnectionBase socket, SavedSession state,
-            TaskCompletionSource<bool> activated, bool resume)
+            TaskCompletionSource<bool> activated, bool resume, byte[] helloPayload)
         {
             state.Attempt = socket;
             try
@@ -179,7 +195,7 @@ namespace VoyageForge.Rpc.Transport
                 long run = Generation;
                 if (!resume)
                 {
-                    if (factories.TryGetValue(state.Kind, out var create)) state.Session = create();
+                    if (factories.TryGetValue(state.Kind, out var registration)) state.Session = registration.Create();
                 }
 
                 if (run != Generation)
@@ -195,6 +211,13 @@ namespace VoyageForge.Rpc.Transport
                     return;
                 }
 
+                state.Session.ReceiveHello(helloPayload, resume);
+                if (run != Generation || state.Session.Closed.IsCompleted)
+                {
+                    state.Session.Dispose();
+                    socket.Dispose();
+                    return;
+                }
                 ConfigureConnection(socket, state.Session.MaxFrameBytes);
                 state.Session.DispatchOnMainThread = DispatchOnMainThread;
                 state.Session.ValidateAttach(resume);
@@ -209,7 +232,15 @@ namespace VoyageForge.Rpc.Transport
             }
 
             if (!resume) unpublishedSessions.Add(state.Session);
-            var reply = socket.SendAsync(CmdOp.SessionReady, resume ? null : state.Ticket);
+            var hello = factories[state.Kind].Hello;
+            var body = resume ? hello : state.Ticket;
+            if (!resume && hello != null)
+            {
+                body = new byte[state.Ticket.Length + hello.Length];
+                state.Ticket.CopyTo(body, 0);
+                hello.CopyTo(body, state.Ticket.Length);
+            }
+            var reply = socket.SendAsync(CmdOp.SessionReady, body);
             WaitForSocket(socket, reply, () =>
             {
                 try

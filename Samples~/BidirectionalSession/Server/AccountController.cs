@@ -5,10 +5,8 @@ using VoyageForge.Rpc.Transport.Samples.BidirectionalSession.Shared;
 
 namespace VoyageForge.Rpc.Transport.Samples.BidirectionalSession.Server
 {
-    [RpcController("Account")]
-    public partial class AccountController : RpcControllerBase
+    public partial class AccountController : RpcControllerBase, IAccountApi
     {
-        [RpcMethod]
         public async Task LoginAsync(string user, string password, CancellationToken ct)
         {
             ct.ThrowIfCancellationRequested();
@@ -20,7 +18,6 @@ namespace VoyageForge.Rpc.Transport.Samples.BidirectionalSession.Server
             await Session.Remote<INotificationApi>().WelcomeAsync("欢迎 " + user, ct).ConfigureAwait(false);
         }
 
-        [RpcMethod]
         public Task<string> GetProfileAsync(CancellationToken ct)
         {
             ct.ThrowIfCancellationRequested();

@@ -19,6 +19,9 @@ namespace VoyageForge.Rpc.Transport
         /// <summary>首次连接为 null，恢复时提交服务端签发的 32 字节凭据。</summary>
         public byte[] ReconnectKey { get; set; }
 
+        /// <summary>拨号端的业务介绍，由会话类型决定具体的 MemoryPack DTO。</summary>
+        public byte[] HelloPayload { get; set; }
+
         /// <summary>校验会话类型：非空且不超过 128 个字符，避免服务端按类型分配资源时失控。</summary>
         /// <param name="kind">对端声明的会话类型。</param>
         internal static void ValidateKind(string kind)
@@ -27,7 +30,14 @@ namespace VoyageForge.Rpc.Transport
                 throw new ArgumentException("会话类型必须为 1 至 128 个字符。", nameof(kind));
         }
         /// <summary>把本对象序列化为 MemoryPack 正文，供 SessionOpen 帧使用。</summary>
-        internal byte[] Encode() => MemoryPackSerializer.Serialize(this);
+        internal byte[] Encode()
+        {
+            byte[] body = MemoryPackSerializer.Serialize(this);
+            // 首次请求预留恢复凭据空间，使相同的 Hello 在恢复时仍能放进握手帧。
+            if (body.Length + (ReconnectKey == null ? KeyBytes : 0) > MaxBytes)
+                throw new ArgumentException("握手请求超过长度上限。");
+            return body;
+        }
 
         /// <summary>
         /// 从握手正文解出请求并校验：会话类型合法，恢复凭据若存在必须是 32 字节。

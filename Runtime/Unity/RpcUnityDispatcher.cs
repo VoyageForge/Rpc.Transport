@@ -13,7 +13,7 @@ namespace VoyageForge.Rpc.Transport.Unity
     /// <summary>管理组件本次启用期间的 TCP 端点，在 Unity 主线程派发网络事件。</summary>
     [DefaultExecutionOrder(-1000)]
     [DisallowMultipleComponent]
-    public abstract class RpcNetworkManager : MonoBehaviour
+    public sealed class RpcUnityDispatcher : MonoBehaviour, Clients.IRpcPeerHost
     {
         /// <summary>本组件生命周期内创建、需要在禁用或退出时统一释放的端点集合。</summary>
         private readonly RpcLifetimeRegistry registry = new RpcLifetimeRegistry();
@@ -29,26 +29,30 @@ namespace VoyageForge.Rpc.Transport.Unity
         private bool accepting;
 
         /// <summary>场景中的具体管理器实例；派生组件在 Awake 中注册。</summary>
-        private static RpcNetworkManager instance;
+        private static RpcUnityDispatcher instance;
 
         /// <summary>应用是否正在退出；退出后拒绝创建端点，避免退出阶段再分配网络资源。</summary>
         private static bool quitting;
 
         /// <summary>取得场景中的具体管理器。将派生组件挂到根 GameObject 上。</summary>
-        public static RpcNetworkManager Instance
+        public static RpcUnityDispatcher Instance
         {
             get
             {
                 if (!Application.isPlaying || quitting)
                     throw new InvalidOperationException("RPC 单例只在播放期间可用。");
                 if (instance == null)
-                    throw new InvalidOperationException("请先在场景中添加 RpcNetworkManager 的派生组件。");
+                    instance = new GameObject(nameof(RpcUnityDispatcher)).AddComponent<RpcUnityDispatcher>();
                 return instance;
             }
         }
 
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
-        private static void ResetQuitFlag() => quitting = false;
+        private static void ResetQuitFlag()
+        {
+            quitting = false;
+            Clients.RpcClientRuntime.GetHost = () => Application.isPlaying ? Instance : null;
+        }
 
         private void Awake()
         {
@@ -62,38 +66,16 @@ namespace VoyageForge.Rpc.Transport.Unity
             DontDestroyOnLoad(gameObject);
         }
 
-        /// <summary>为新建的服务端登记会话工厂，每个服务端只配置一次。</summary>
-        protected abstract void ConfigureSessions(RpcServer server);
+        /// <summary>连接在主线程接入派发器，退出播放或脚本重载时统一释放。</summary>
+        void Clients.IRpcPeerHost.Attach<T>(RpcPeer<T> peer) => Attach(peer);
 
-        /// <summary>创建由本单例派发事件并释放的服务端，调用 Start 后开始监听。</summary>
-        public TcpServer CreateServer(int retentionMilliseconds = 30000)
+        internal void Attach<T>(RpcPeer<T> peer) where T : Session
         {
-            var server = new TcpServer(retentionMilliseconds);
-            try
-            {
-                ConfigureSessions(server);
-                return Own<TcpServer, Session>(server);
-            }
-            catch
-            {
-                server.Dispose();
-                throw;
-            }
-        }
-
-        /// <summary>创建由本单例派发事件并释放的客户端，调用 Start 后开始连接。</summary>
-        public RpcClient<T> CreateClient<T>(string kind, Func<T> create, int retentionMilliseconds = 30000) where T : Session =>
-            Own<RpcClient<T>, T>(new RpcClient<T>(kind, create, retentionMilliseconds));
-
-        private TPeer Own<TPeer, T>(TPeer peer) where TPeer : RpcPeer<T> where T : Session
-        {
-            if (instance != this || !isActiveAndEnabled || quitting)
-                throw new InvalidOperationException("RPC 单例已经停用。");
+            if (!isActiveAndEnabled || quitting) throw new InvalidOperationException("RPC 派发器已关闭。");
             peer.PostToHost = Post;
             peer.DispatchOnMainThread = EnqueueRpcAsync;
             registry.Register(peer);
             peer.Released += registry.Unregister;
-            return peer;
         }
 
         /// <summary>接收线程只提交就绪事件。禁用后停止接收，端点关闭会取消待执行请求。</summary>

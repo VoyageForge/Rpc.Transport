@@ -17,7 +17,7 @@ namespace VoyageForge.Rpc.Transport.Samples.BidirectionalSession
         private VisualElement root;
         private ClientSession client;
         private Session server;
-        private RpcClient<ClientSession> outgoing;
+        private TcpRpcClient<ClientSession> outgoing;
         private TcpServer incoming;
         private CancellationTokenSource request;
         private readonly Queue<string> entries = new Queue<string>();
@@ -54,9 +54,9 @@ namespace VoyageForge.Rpc.Transport.Samples.BidirectionalSession
             busy = true;
             try
             {
-                incoming = RpcNetworkManager.Instance.CreateServer();
+                incoming = TcpRpcServerHost.Instance.CreateServer();
 
-                outgoing = DemoNetworkManager.CreateGameClient();
+                outgoing = new TcpRpcClient<ClientSession>(DemoNetworkManager.GameSessionKind);
                 incoming.Connected += OnServerConnected;
                 outgoing.Connected += OnClientConnected;
                 outgoing.Suspended += OnSuspended;
@@ -66,7 +66,7 @@ namespace VoyageForge.Rpc.Transport.Samples.BidirectionalSession
                 outgoing.Error += ConnectionFailed;
                 var address = incoming.Start(new IPEndPoint(IPAddress.Loopback, 0));
                 Set("endpoint", address + " · TCP");
-                outgoing.Start(address);
+                outgoing.Start(address, new ClientHello { DeviceId = SystemInfo.deviceUniqueIdentifier });
             }
             catch (Exception error)
             {
@@ -85,6 +85,7 @@ namespace VoyageForge.Rpc.Transport.Samples.BidirectionalSession
         private void OnClientConnected(ClientSession session)
         {
             client = session;
+            client.AutoReconnect = true;
             Ready();
         }
 

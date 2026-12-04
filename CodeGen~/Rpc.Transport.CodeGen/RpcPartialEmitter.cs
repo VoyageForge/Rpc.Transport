@@ -20,7 +20,13 @@ namespace VoyageForge.Rpc.CodeGen
             if (!(model.GetDeclaredSymbol(node, context.CancellationToken) is INamedTypeSymbol owner)) return null;
             var anchor = owner.GetAttributes().FirstOrDefault(a => IsOwnerAttribute(a.AttributeClass?.ToDisplayString()))
                 ?.ApplicationSyntaxReference;
-            if (anchor == null || anchor.SyntaxTree != node.SyntaxTree || !node.Span.Contains(anchor.Span)) return null;
+            if (anchor == null)
+            {
+                // 无需在实现类上标注协议。只在一个带基类列表的部分声明中生成注册方法。
+                if (node.BaseList == null || owner.IsAbstract || !Derives(owner, ControllerBase)) return null;
+                anchor = owner.DeclaringSyntaxReferences.First(r => ((TypeDeclarationSyntax)r.GetSyntax()).BaseList != null);
+            }
+            if (anchor.SyntaxTree != node.SyntaxTree || !node.Span.Contains(anchor.Span)) return null;
 
             var emitter = new RpcPartialEmitter(owner, model, node.CloseBraceToken.SpanStart);
             string members = emitter.Generate();
@@ -42,7 +48,7 @@ namespace VoyageForge.Rpc.CodeGen
         }
 
         private static bool IsOwnerAttribute(string name) =>
-            name == ContractAttr || name == RpcControllerAttr || name == SessionAttr || name == ApiAttr || name == Binding;
+            name == ContractAttr || name == SessionAttr || name == ApiAttr || name == Binding;
 
         private readonly INamedTypeSymbol owner;
         private readonly SemanticModel model;
@@ -61,13 +67,14 @@ namespace VoyageForge.Rpc.CodeGen
         {
             Require(owner.ContainingType == null && !owner.IsGenericType && IsPartial(owner), "RPC 声明必须是顶层非泛型 partial 类型。");
             if (Attribute(owner, ContractAttr) != null) EmitContract();
-            else if (Attribute(owner, RpcControllerAttr) != null) EmitController();
+            else if (Derives(owner, ControllerBase)) EmitController();
             else EmitSession();
             return code.ToString();
         }
 
         private sealed class Call
         {
+            public INamedTypeSymbol Contract;
             public IMethodSymbol Method;
             public List<IParameterSymbol> Args;
             public IParameterSymbol Token;
@@ -77,13 +84,10 @@ namespace VoyageForge.Rpc.CodeGen
             public string Literal => "0x" + Number.ToString("X16") + "UL";
         }
 
-        private List<Call> Calls(INamedTypeSymbol type, bool inbound)
+        private List<Call> Calls(INamedTypeSymbol contract)
         {
-            var attr = Attribute(type, inbound ? RpcControllerAttr : ContractAttr);
-            string name = attr?.ConstructorArguments.FirstOrDefault().Value as string;
-            if (string.IsNullOrWhiteSpace(name))
-                name = inbound ? Regex.Replace(type.Name, "Controller$", "") : ControllerName(type);
-            var methods = inbound ? type.GetMembers().OfType<IMethodSymbol>().Where(m => Attribute(m, RpcMethodAttr) != null) : Methods(type);
+            string name = ControllerName(contract);
+            var methods = Methods(contract);
             var calls = new List<Call>();
             foreach (var method in methods.OrderBy(MethodIdentity, StringComparer.Ordinal))
             {
@@ -93,7 +97,7 @@ namespace VoyageForge.Rpc.CodeGen
                 if (string.IsNullOrWhiteSpace(wire)) wire = method.Name;
                 ulong number = Hash(CanonicalKey(name, wire, args, method.ReturnType));
                 Require(calls.All(c => c.Number != number), "Duplicate MethodId: " + wire);
-                calls.Add(new Call { Method = method, Args = args, Token = token, Result = result, WireName = wire, Number = number });
+                calls.Add(new Call { Contract = contract, Method = method, Args = args, Token = token, Result = result, WireName = wire, Number = number });
             }
             foreach (var call in calls)
             {
@@ -110,15 +114,15 @@ namespace VoyageForge.Rpc.CodeGen
         {
             Require(owner.TypeKind == TypeKind.Interface && owner.DeclaredAccessibility == Accessibility.Public, "Expected public interface.");
             Require(!owner.AllInterfaces.Concat(new[]{owner}).SelectMany(i => i.GetMembers()).Any(m => m is IPropertySymbol || m is IEventSymbol), "RPC contracts only support methods.");
-            EmitDtos(Calls(owner, false), true);
+            EmitDtos(Calls(owner));
         }
 
-        private void EmitDtos(List<Call> calls, bool exposed)
+        private void EmitDtos(List<Call> calls)
         {
             foreach (var call in calls.Where(c => c.Args.Count > 0))
             {
                 Line("[global::MemoryPack.MemoryPackable]");
-                Line((exposed ? "public" : "private") + " sealed partial class " + call.Dto + " {");
+                Line("public sealed partial class " + call.Dto + " {");
                 foreach (var arg in call.Args)
                     Line("public " + Type(arg.Type) + " " + Id(arg.Name) + " { get; set; }");
                 Line("}");
@@ -129,19 +133,32 @@ namespace VoyageForge.Rpc.CodeGen
         private string Framework(string name) => Type(model.Compilation.GetTypeByMetadataName("VoyageForge.Rpc.Transport." + name)
             ?? throw new InvalidOperationException("Missing transport type: " + name));
 
+        private List<Call> ControllerCalls(INamedTypeSymbol controller)
+        {
+            var calls = new List<Call>();
+            foreach (var contract in controller.AllInterfaces.Where(i => Attribute(i, ContractAttr) != null))
+            {
+                foreach (var call in Calls(contract))
+                {
+                    var existing = calls.FirstOrDefault(c => c.Number == call.Number);
+                    if (existing == null) calls.Add(call);
+                    else Require(SymbolEqualityComparer.Default.Equals(existing.Method, call.Method),
+                        "Duplicate route: " + contract + "." + call.Method.Name);
+                }
+            }
+            // 一个实现可以服务多个协议；同名方法各自保留协议的 MethodId 和 DTO。
+            foreach (var group in calls.GroupBy(c => c.Dispatch).Where(g => g.Count() > 1))
+                foreach (var call in group) call.Dispatch += "_" + call.Number.ToString("X16");
+            return calls;
+        }
+
         private void EmitController()
         {
-            Require(Derives(owner, ControllerBase) && !owner.IsAbstract, "Expected concrete RpcControllerBase.");
-            var calls = Calls(owner, true);
-            EmitDtos(calls, false);
-            bool MainThread(Call call) =>
-                Marked(Attribute(owner, RpcControllerAttr)) || Marked(Attribute(call.Method, RpcMethodAttr));
-            static bool Marked(AttributeData? attribute) =>
-                attribute?.NamedArguments.Any(arg => arg.Key == "RunOnMainThread" && arg.Value.Value is true) == true;
-
+            var calls = ControllerCalls(owner);
+            bool MainThread(Call call) => Derives(owner, MainThreadBase) ||
+                Attribute(call.Method, RpcMethodAttr)?.NamedArguments.Any(arg =>
+                    arg.Key == "RunOnMainThread" && arg.Value.Value is true) == true;
             string self = Id(owner.Name);
-            string protocol = Attribute(owner, RpcControllerAttr)?.ConstructorArguments.FirstOrDefault().Value as string;
-            if (string.IsNullOrWhiteSpace(protocol)) protocol = Regex.Replace(owner.Name, "Controller$", "");
             Line($"public static void RegisterRpc({Framework("RpcControllerRegistry")} registry, global::System.Func<{self}> factory) {{");
             Line("registry.Controllers.Register(factory);");
             foreach (var c in calls)
@@ -149,7 +166,7 @@ namespace VoyageForge.Rpc.CodeGen
                 string route = "route" + c.Dispatch.Substring("Dispatch".Length);
                 Line($"var {route} = new {Framework("RpcMethodDescriptor")}();");
                 Line($"{route}.MethodId = {c.Literal};");
-                Line($"{route}.ControllerName = {Lit(protocol)};");
+                Line($"{route}.ControllerName = {Lit(ControllerName(c.Contract))};");
                 Line($"{route}.MethodName = {Lit(c.WireName)};");
                 Line($"{route}.Signature = {Lit(Signature(c.Args))};");
                 if (MainThread(c)) Line($"{route}.PrepareMainThreadCall = {c.Dispatch};");
@@ -164,12 +181,12 @@ namespace VoyageForge.Rpc.CodeGen
                     Line($"private static global::System.Func<global::System.Threading.Tasks.Task<byte[]>> {c.Dispatch}({Transport}Session session, {Transport}Request<global::System.ReadOnlyMemory<byte>> packet, global::System.Threading.CancellationToken ct) {{");
                 else Line($"private async global::System.Threading.Tasks.Task<byte[]> {c.Dispatch}({Transport}Request<global::System.ReadOnlyMemory<byte>> packet, global::System.Threading.CancellationToken ct) {{");
                 if (c.Args.Count > 0)
-                    Line($"var args = global::MemoryPack.MemoryPackSerializer.Deserialize<{c.Dto}>(packet.Data.Span);");
+                    Line($"var args = global::MemoryPack.MemoryPackSerializer.Deserialize<{Type(c.Contract)}.{c.Dto}>(packet.Data.Span);");
                 var args = c.Args.Select(a => "args." + Id(a.Name)).ToList();
                 if (c.Token != null) args.Add("ct");
                 if (queued) Line("return async () => {");
                 string controller = queued ? $"session.Local<{self}>()" : "this";
-                Line($"{(c.Result == null ? "" : "var result = ")}await {controller}.{Id(c.Method.Name)}({string.Join(", ", args)}).ConfigureAwait(false);");
+                Line($"{(c.Result == null ? "" : "var result = ")}await (({Type(c.Method.ContainingType)}){controller}).{Id(c.Method.Name)}({string.Join(", ", args)}).ConfigureAwait(false);");
                 Line(c.Result == null ? "return global::System.Array.Empty<byte>();" : "return global::MemoryPack.MemoryPackSerializer.Serialize(result);");
                 if (queued) Line("};");
                 Line("}");
@@ -187,44 +204,52 @@ namespace VoyageForge.Rpc.CodeGen
 
         private void EmitSession()
         {
-            Require(owner.BaseType?.ToDisplayString() == "VoyageForge.Rpc.Transport.Session" && !owner.IsAbstract, "Expected concrete Session subclass.");
-            Require(owner.InstanceConstructors.All(c => c.IsImplicitlyDeclared) && owner.GetMembers("Create").IsEmpty, "Create and constructors are generated.");
+            Require((owner.BaseType?.OriginalDefinition.ToDisplayString() == "VoyageForge.Rpc.Transport.Session<THello>" || owner.BaseType?.ToDisplayString() == "VoyageForge.Rpc.Transport.Session") && !owner.IsAbstract, "Expected concrete Session subclass.");
+            Require(owner.InstanceConstructors.All(c => c.IsImplicitlyDeclared), "Session constructors are generated.");
             var contracts = Bindings(ApiAttr);
             var controllers = Bindings(Binding);
             var self = Id(owner.Name);
             var registry = Framework("RpcControllerRegistry");
-            Line($"private {self}({registry} registry, int maxFrameBytes) : base(registry, maxFrameBytes) {{");
             string Proxy(INamedTypeSymbol c) => (contracts.Count(t => t.Name == c.Name) == 1 ? c.Name : SafeName(c.ToDisplayString())) + "Proxy";
+            string Factory(INamedTypeSymbol c) => "create" + (controllers.Count(other => c.Name == other.Name) == 1 ? c.Name : SafeName(c.ToDisplayString()));
+            var factories = controllers.Select(c => "global::System.Func<" + Type(c) + "> " + Factory(c)).ToArray();
+            var factoryNames = string.Join(", ", controllers.Select(Factory));
+            string registryInitializer = controllers.Count == 0 ? $"new {registry}()" : $"CreateControllerRegistry({factoryNames})";
+            string constructorParameters = controllers.Count == 0 ? "int maxFrameBytes" :
+                "int maxFrameBytes = DefaultMaxFrameBytes, " + string.Join(", ", factories.Select(f => f + " = null"));
+
+            // 基类在构造期间封存路由，必须在进入基类构造函数前完成 Controller 注册。
+            Line($"public {self}() : this(DefaultMaxFrameBytes) {{ }}");
+            Line($"public {self}({constructorParameters}) : base({registryInitializer}, maxFrameBytes) {{");
             foreach (var contract in contracts)
             {
-                Require(Attribute(contract, ContractAttr) != null, "Missing RpcContract: " + contract);
+                Require(Attribute(contract, ContractAttr) != null, "Missing RpcInterface: " + contract);
                 Line($"RegisterRemote<{Type(contract)}>(new {Proxy(contract)}(this));");
             }
             Line("}");
-            string Factory(INamedTypeSymbol c) => "create" + (controllers.Count(other => c.Name == other.Name) == 1 ? c.Name : SafeName(c.ToDisplayString()));
-            var factories = controllers.Select(c => "global::System.Func<" + Type(c) + "> " + Factory(c) + " = null").ToArray();
-            Line($"public static {self} Create(global::System.Net.Sockets.TcpClient socket = null, int maxFrameBytes = DefaultMaxFrameBytes" +
-                (factories.Length == 0 ? "" : ", " + string.Join(", ", factories)) + ") {");
-            Line($"var registry = new {registry}();");
-            var routes = new HashSet<ulong>();
-            for (int i = 0; i < controllers.Count; i++)
+            if (controllers.Count > 0)
             {
-                var c = controllers[i];
-                Require(Attribute(c, RpcControllerAttr) != null && Derives(c, ControllerBase), "Invalid controller binding: " + c);
-                foreach (var route in Calls(c,true)) Require(routes.Add(route.Number), "Duplicate route: " + route.WireName);
-                bool constructible = c.InstanceConstructors.Any(k => k.Parameters.Length == 0 && model.Compilation.IsSymbolAccessibleWithin(k, owner));
-                string fallback = constructible ? $"(() => new {Type(c)}())" : $"throw new global::System.ArgumentNullException(nameof({Factory(c)}))";
-                Line($"{Type(c)}.RegisterRpc(registry, {Factory(c)} ?? {fallback});");
+                Line($"private static {registry} CreateControllerRegistry({string.Join(", ", factories)}) {{");
+                Line($"var registry = new {registry}();");
+                var routes = new HashSet<ulong>();
+                for (int i = 0; i < controllers.Count; i++)
+                {
+                    var c = controllers[i];
+                    Require(!c.IsAbstract && Derives(c, ControllerBase), "Invalid controller binding: " + c);
+                    foreach (var route in ControllerCalls(c)) Require(routes.Add(route.Number), "Duplicate route: " + route.WireName);
+                    bool constructible = c.InstanceConstructors.Any(k => k.Parameters.Length == 0 && model.Compilation.IsSymbolAccessibleWithin(k, owner));
+                    string fallback = constructible ? $"(() => new {Type(c)}())" : $"throw new global::System.ArgumentNullException(nameof({Factory(c)}))";
+                    Line($"{Type(c)}.RegisterRpc(registry, {Factory(c)} ?? {fallback});");
+                }
+                Line("return registry;");
+                Line("}");
             }
-            Line($"var session = new {self}(registry, maxFrameBytes);");
-            Line("if (socket != null) session.Attach(socket);");
-            Line("return session; }");
             foreach (var c in contracts)
             {
                 Line($"private sealed class {Proxy(c)} : {Type(c)} {{");
                 Line($"private readonly {self} session;");
                 Line($"public {Proxy(c)}({self} session) {{ this.session = session; }}");
-                foreach (var call in Calls(c, false))
+                foreach (var call in Calls(c))
                 {
                     var m = call.Method;
                     string argsType = call.Args.Count == 0 ? Framework("RpcUnit") : Type(c) + "." + call.Dto;
