@@ -65,6 +65,16 @@ namespace VoyageForge.Rpc.Transport
         /// <summary>客户端持有的重连凭据，供 Connect(ip, port, key) 接回服务端原会话。请勿记录到日志。</summary>
         public string ReconnectKey { get; internal set; }
 
+        /// <summary>
+        /// 收到入站 RPC 时触发（已解析出方法描述符之后、真正调用 Controller 之前）。
+        ///
+        /// <para>
+        /// 宿主可按会话订阅它，用来打「来自某一端的操作」日志
+        /// （例如 FieldOps 对中控 / 客户端发起的操作）。订阅者抛出的异常不会影响请求处理。
+        /// </para>
+        /// </summary>
+        public event Action<RpcMethodDescriptor> InboundRequested;
+
         /// <summary>取得当前连接为指定远端契约创建的代理。</summary>
         public TApi Remote<TApi>() where TApi : class
         {
@@ -161,6 +171,8 @@ namespace VoyageForge.Rpc.Transport
             if (!_registry.TryGet(request.MethodId, out RpcMethodDescriptor descriptor))
                 return (false, RpcWire.Encode("METHOD_NOT_FOUND:0x" + request.MethodId.ToString("X16")));
 
+            NotifyInboundRequested(descriptor);
+
             if (descriptor.RunOnMainThread)
             {
                 // 标记为主线程的方法：后台只负责解码参数，真正的 Controller 调用
@@ -172,6 +184,25 @@ namespace VoyageForge.Rpc.Transport
             {
                 // 普通方法直接在当前接收线程执行，不阻塞读循环（await 期间下一包可继续派发）。
                 return (true, await descriptor.Handler(this, request, ct).ConfigureAwait(false));
+            }
+        }
+
+        /// <summary>
+        /// 通知入站请求订阅者；订阅者异常不能影响请求处理。
+        /// </summary>
+        /// <param name="descriptor">命中的本地方法描述符。</param>
+        private void NotifyInboundRequested(RpcMethodDescriptor descriptor)
+        {
+            Action<RpcMethodDescriptor> listeners = InboundRequested;
+
+            if (listeners == null) return;
+
+            try
+            {
+                listeners(descriptor);
+            }
+            catch (Exception)
+            {
             }
         }
 
