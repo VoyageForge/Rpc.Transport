@@ -67,6 +67,8 @@ namespace VoyageForge.Rpc.Transport.Tests
             using var silent = new HandshakeConnection();
             local.Attach(silent);
             var close = local.CloseAsync();
+            Assert.AreEqual(RpcSessionState.Closing, local.State);
+            Assert.IsNull(local.Connection);
             Assert.AreSame(close, local.CloseAsync());
             Assert.AreEqual((byte)CmdOp.SessionClose, silent.Reply[0]);
             Assert.IsTrue(close.Wait(4000));
@@ -76,15 +78,37 @@ namespace VoyageForge.Rpc.Transport.Tests
         }
 
         [Test]
+        public void 已撤销的拨号不能取消或接管新的拨号()
+        {
+            using var local = new Peer();
+            using var wire = new HandshakeConnection();
+            var first = new object();
+            var second = new object();
+            Assert.IsTrue(local.Lifetime.TryBeginConnect(first));
+            Assert.IsFalse(local.Lifetime.TryBeginConnect(second));
+            local.Lifetime.CancelConnect(first);
+            Assert.IsTrue(local.Lifetime.TryBeginConnect(second));
+            local.Lifetime.CancelConnect(first);
+            Assert.AreEqual(RpcSessionState.Connecting, local.State);
+            Assert.Throws<InvalidOperationException>(() => local.Lifetime.Attach(wire, 30000, false, first));
+            Assert.IsNull(local.Connection);
+            local.Lifetime.CancelConnect(second);
+            Assert.AreEqual(RpcSessionState.Created, local.State);
+        }
+
+        [Test]
         public void 首次握手失败后同一实例可以再次拨号()
         {
             using var server = new TcpServer();
             var address = server.Start(Loopback);
             using var local = new Peer();
+            Assert.AreEqual(RpcSessionState.Created, local.State);
             var failed = local.ConnectAsync(address);
+            Assert.AreEqual(RpcSessionState.Connecting, local.State);
             Until(() => failed.IsCompleted, server.Poll);
             Assert.IsInstanceOf<IOException>(failed.Exception.GetBaseException());
             Assert.IsFalse(local.Closed.IsCompleted);
+            Assert.AreEqual(RpcSessionState.Created, local.State);
             server.RegisterSession("game", () => new Peer());
             var connected = local.ConnectAsync(address);
             Until(() => connected.IsCompleted && server.Sessions.Count == 1, server.Poll);
@@ -160,6 +184,44 @@ namespace VoyageForge.Rpc.Transport.Tests
             client.Stop();
             CollectionAssert.AreEqual(new[] { "OnConnected", "connected", "CONNECTION_LOST", "suspended",
                 "OnReconnecting", "reconnecting", "OnResumed", "resumed", "OnClosed", "CONNECTION_CLOSED" }, local.Calls);
+        }
+
+        [Test]
+        public void 挂起后开启自动恢复只替换通道且状态与回调一致()
+        {
+            using var server = new TcpServer();
+            server.RegisterSession("game", () => new Peer());
+            using var local = new Peer();
+            using var client = new TcpRpcClient<Peer>("game", () => local);
+            var states = new List<RpcSessionState>();
+            void Record() => states.Add(local.State);
+            local.Connected += Record;
+            local.Suspended += Record;
+            local.Reconnecting += Record;
+            local.Resumed += Record;
+            local.Terminated += _ => Record();
+            void Poll() { server.Poll(); client.Poll(); }
+
+            client.Start(server.Start(Loopback));
+            Until(() => local.IsConnected && server.Sessions.Count == 1, Poll);
+            var first = local.Lifetime.Channel;
+            var proxy = local.Remote<Func<Task<int>>>();
+            local.Suspend();
+            Until(() => server.Sessions[0].IsSuspended && states.Count == 2, Poll);
+            Assert.IsNull(local.Connection);
+            local.AutoReconnect = true;
+            Until(() => local.IsConnected && states.Count >= 4, Poll);
+
+            Assert.AreNotSame(first, local.Lifetime.Channel);
+            Assert.AreSame(proxy, local.Remote<Func<Task<int>>>());
+            local.Lifetime.ReceiveCloseAsync(first).GetAwaiter().GetResult();
+            Assert.IsTrue(local.IsConnected);
+            client.Stop();
+            CollectionAssert.AreEqual(new[]
+            {
+                RpcSessionState.Connected, RpcSessionState.Suspended, RpcSessionState.Reconnecting,
+                RpcSessionState.Connected, RpcSessionState.Closed
+            }, states);
         }
 
         [Test]
@@ -387,7 +449,7 @@ namespace VoyageForge.Rpc.Transport.Tests
                 Assert.IsNotNull(restoredConnection);
                 Assert.AreNotSame(oldConnection, restoredConnection);
                 // 旧连接的迟到通知不得清掉刚刚恢复的连接。
-                outbound.Lost(oldConnection, "CONNECTION_LOST");
+                outbound.Lifetime.Lost(oldConnection, "CONNECTION_LOST");
                 Assert.AreSame(restoredConnection, outbound.Connection);
                 Assert.AreSame(proxy, outbound.Remote<Func<Task<int>>>());
                 Assert.IsFalse(outbound.Closed.IsCompleted);
@@ -667,6 +729,7 @@ namespace VoyageForge.Rpc.Transport.Tests
             second.Written.SetResult(true);
             Until(() => second.IsClosed && secondOpen.IsCompleted, server.Poll);
             Assert.IsTrue(session.IsSuspended);
+            Assert.AreEqual(RpcSessionState.Reconnecting, session.State);
             Assert.AreEqual(0, resumed);
 
             if (firstWriteFails)
@@ -674,6 +737,8 @@ namespace VoyageForge.Rpc.Transport.Tests
             else
                 first.Written.SetResult(true);
             Until(() => firstOpen.IsCompleted && (firstWriteFails ? first.IsClosed : resumed == 1), server.Poll);
+
+            Assert.AreEqual(firstWriteFails ? RpcSessionState.Suspended : RpcSessionState.Connected, session.State);
 
             // 被拒的连接已关闭；再发起一次独立握手，只有占位释放且原会话仍挂起时才能成功。
             using var retry = new HandshakeConnection();

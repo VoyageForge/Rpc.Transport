@@ -60,7 +60,7 @@ namespace VoyageForge.Rpc.Transport.Clients
                 if (state.Session.Closed.IsCompleted)
                     done.TrySetException(new IOException("会话已结束。"));
             }
-            state.Session.StateChanged += Ended;
+            state.Session.Lifetime.Changed += Ended;
             try
             {
                 Ended();
@@ -77,7 +77,7 @@ namespace VoyageForge.Rpc.Transport.Clients
                 }, token);
                 await done.Task.ConfigureAwait(false);
             }
-            finally { state.Session.StateChanged -= Ended; }
+            finally { state.Session.Lifetime.Changed -= Ended; }
         }
 
         protected override void Forget(TSession session) => StopCore();
@@ -171,6 +171,7 @@ namespace VoyageForge.Rpc.Transport.Clients
                 {
                     socket.Dispose();
                     var error = new IOException("服务端已拒绝恢复会话。");
+                    previous.Session.Lifetime.CancelResume();
                     if (!previous.Session.Closed.IsCompleted) previous.Session.NotifyReconnectFailed(error);
                     previous.Reject();
                     failed?.Invoke(error);
@@ -192,7 +193,7 @@ namespace VoyageForge.Rpc.Transport.Clients
             if (previous != null)
             {
                 previous.AnnounceSuspension();
-                if (current == previous && !previous.Session.Closed.IsCompleted)
+                if (current == previous && previous.Session.Lifetime.TryBeginResume())
                     previous.Session.NotifyReconnecting();
             }
         }
@@ -229,10 +230,10 @@ namespace VoyageForge.Rpc.Transport.Clients
                     return;
                 }
                 ConfigureConnection(socket, state.Session.MaxFrameBytes);
-                state.Session.DispatchOnMainThread = DispatchOnMainThread;
-                state.Session.Attach(socket, retentionMs, resume);
-                state.Session.ResumeClient = () => ResumeAsync(state);
-                state.Session.ReconnectKey = Convert.ToBase64String(state.Ticket);
+                state.Session.Dispatcher.DispatchOnMainThread = DispatchOnMainThread;
+                state.Session.Lifetime.Attach(socket, retentionMs, resume,
+                    dialOwner: CallerOwnsCandidate && !resume ? this : null,
+                    key: Convert.ToBase64String(state.Ticket), resumeClient: () => ResumeAsync(state));
             }
             catch (Exception error)
             {

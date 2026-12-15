@@ -1,25 +1,58 @@
 # 双向 RPC 的职责边界与会话生命周期
 
-设计与实现 · 2026-12-03
+## 业务只需要持有 Session
 
-客户端可预先构造 Session 并调用 TCP 扩展 `ConnectAsync`，服务端保持握手后按 Kind 创建实例。客户端默认只挂起，业务可以手动调用 `ReconnectAsync` 或打开 `AutoReconnect`。在线双方主动结束会话都走 SessionClose / SessionClosed。
+调用本地 Controller 用 `Local<T>()`，调用对端用 `Remote<T>()`。判断能否发送请求用 `IsConnected`，排查连接过程用 `State`。通常只需要处理 `Connected`、`Suspended`、`Resumed` 和 `Terminated`。框架内部的通道和分发器由会话自动创建。
 
-## 当前实现
+```mermaid
+flowchart TB
+    App[业务代码] --> S["Session · 黑板与远端代理"]
+    Peer["RpcClient / RpcServer"] -->|接入或恢复| L
+    S -->|生命周期操作| L["SessionLifetime · 状态与恢复期限"]
+    S -->|Local / InvokeAsync| D["RpcDispatcher · 路由与 CallId"]
+    L -->|绑定或替换| C["RpcChannel · 在途调用与心跳"]
+    D -->|出站| C
+    C -->|入站| D
+    D -->|Local| E["LocalExecutor · Controller 工厂"]
+    C <-->|完整字节包| T["ConnectionBase / TcpConnection"]
+```
 
-VoyageForge 的一条 TCP 连接可以同时承载两个方向的 RPC。物理连接断开后，两端可以在恢复窗口内把新连接绑定到原来的逻辑会话。类型的职责按状态的存活时间划分。
+同一条 TCP 连接两端各自拥有一套上述对象。原客户端恢复成功后，两端保留各自的 Session、代理、黑板和调用编号，替换 RpcChannel 和物理连接。旧通道的等待项随断线结束，框架不会重放旧请求。
 
-Session 保存黑板、代理和下一个 CallId。每条激活的 Connection 使用 OutboundCalls、InboundCalls 和 SessionHeartbeat 处理本连接的调用及心跳。跟踪一次出站请求时，从 OutboundCalls 可以读到发送、响应匹配和断开清理。[出站调用](../Runtime/Scripts/Session/OutboundCalls.cs) · [入站调用](../Runtime/Scripts/Session/InboundCalls.cs) · [连接与收包回调](../Runtime/Scripts/Abstractions/ConnectionBase.cs)
+## 状态怎么读
 
-首次接入与恢复都从握手开始。端点选定 Session 后切换接收回调，传输层继续使用原读循环。[握手处理](../Runtime/Scripts/Session/SessionHandshake.cs) · [使用方式](README.md)
+```mermaid
+stateDiagram-v2
+    [*] --> Created
+    Created --> Connecting: 预建会话发起 ConnectAsync
+    Connecting --> Created: 首次拨号失败或取消
+    Connecting --> Connected: 握手通过
+    Created --> Connected: 工厂接入或直接 Attach
+    Connected --> Suspended: 可恢复连接中断
+    Suspended --> Reconnecting: 开始恢复
+    Reconnecting --> Suspended: 暂时失败
+    Reconnecting --> Connected: 原实例接入成功
+    Suspended --> Closed: 窗口到期或主动结束
+    Reconnecting --> Closed: 窗口到期或客户端收到拒绝
+    Connected --> Closing: 主动或对端关闭
+    Closing --> Closed: 确认、超时或断线
+    Connected --> Closed: 直接 Attach 后断线
+    Closed --> [*]
+```
 
-## 每个 socket 对应一个 Connection
+`IsSuspended` 在 `Suspended` 和 `Reconnecting` 都为真，恢复尝试沿用原截止时间。`Session.Connection` 只在有可用连接时返回实例。`Dispose()` 可以从任意阶段永久结束会话。
 
-每接受一个 socket，立即创建一个 `TcpConnection` 并启动读循环。握手成功前，Connection 由端点持有。握手成功后，Session 直接引用这条 Connection，socket 始终由原来的 TcpConnection 持有。会话通过只读的 `Session.Connection` 暴露当前连接，挂起期间返回 `null`。
+客户端通过 `session.ConnectAsync` 拨号时，预建实例可以观察到 `Connecting`。使用端点工厂时，客户端在收到 `SessionReady` 后才取出本地实例。服务端在收到 `SessionOpen` 后才按 Kind 创建实例或按凭据找回原实例。直接 `session.Attach(connection)` 跳过端点握手和恢复窗口。
+
+## 维护时从哪里开始
 
 | 对象 | 持有的状态 | 何时创建、何时结束 |
 |---|---|---|
-| `Connection`（TCP 实现为 `TcpConnection`） | socket 与读写状态、本连接的出站等待项、入站取消源和心跳 | 每次物理接入创建。提供完整包、握手和断开回调；断开时结束本连接上的等待、取消入站执行并停止心跳。 |
-| `Session` | 黑板、执行器、Controller、远端代理、下一个 CallId、当前 Connection 和恢复期限 | 首次握手按 Kind 创建。恢复时保留原 Session 及业务状态，只替换当前 Connection。 |
+| [Session](../Runtime/Scripts/Session/Session.cs) | 业务黑板、代理、生命周期回调 | 业务预建或端点工厂创建。同一实例可跨连接存活。 |
+| [SessionLifetime](../Runtime/Scripts/Session/SessionLifetime.cs) | 当前状态、通道、恢复期限、关闭任务 | 跟随 Session。统一校验接入、断开、挂起、恢复和关闭。 |
+| [RpcDispatcher](../Runtime/Scripts/Session/RpcDispatcher.cs) | 方法注册表、Controller 工厂入口、CallId 计数器和主线程派发入口 | 跟随 Session。每次出站时读取当前可用通道。 |
+| [RpcChannel](../Runtime/Scripts/Session/RpcChannel.cs) | OutboundCalls、InboundCalls、心跳和关闭确认 | 每次绑定创建，断开后清理本通道的等待项。 |
+| [ConnectionBase](../Runtime/Scripts/Abstractions/ConnectionBase.cs) | 完整包接收回调、连接生命周期和关闭通知 | TCP 实现负责 socket、分帧和串行写入。握手与业务共用一次读循环。 |
 | `RpcServer` / `RpcClient<TSession>` | 服务端持有 Kind 工厂表、会话与恢复凭据的映射；客户端持有拨号和重试状态 | 端点负责握手、接入或恢复会话。`Stop` 停止本次运行，`Dispose` 永久释放端点。 |
 | `TcpRpcServerHost` | 本组件创建的监听端点 | 场景禁用或销毁时释放所持服务端。 |
 | `RpcUnityDispatcher` | 主线程队列和 Unity 托管的端点 | 按帧预算交付网络事件和主线程调用，在退出播放或重载时关闭端点。独立客户端在 Unity 主线程构造时自动登记。 |
@@ -32,8 +65,8 @@ Connection 收到 `SessionOpen` 后，通过握手回调告知端点本次意图
 
 | 调用方向 | 一次调用的完整路径 |
 |---|---|
-| 本端发起 | Session 分配 CallId → 当前 Connection 登记等待项 → 发送请求 → 收到响应后按 CallId 完成等待项。本地取消和连接关闭也在这里结束等待。 |
-| 对端发起 | 收到请求 → 接收请求的 Connection 建立取消作用域 → 根据 MethodId 解码参数并启动 Controller → 沿收到请求时的 Connection 发送响应。收到取消帧时通知对应的执行。 |
+| 本端发起 | RpcDispatcher 分配 CallId → 当前 RpcChannel 登记等待项 → 发送请求 → 收到响应后按 CallId 完成等待项。本地取消和连接关闭也在这里结束等待。 |
+| 对端发起 | 收到请求 → 接收请求的 RpcChannel 建立取消作用域 → 根据 MethodId 解码参数并启动 Controller → 沿收到请求时的 Connection 发送响应。收到取消帧时通知对应的执行。 |
 
 **以示例中的登录为例。** 服务端处理 `LoginAsync` 期间，会通过同一条连接反向调用客户端的 `WelcomeAsync`。读循环交付登录请求后必须能够继续收包，否则欢迎调用的响应无法被读取，登录也无法完成。标记为主线程执行的方法在后台解码参数后入队，队列负责启动业务代码，读循环可以继续处理响应、取消与心跳。[登录示例](../Samples~/BidirectionalSession/Server/AccountController.cs) · [主线程队列](../Runtime/Unity/RpcUnityDispatcher.cs)
 
@@ -61,7 +94,7 @@ TCP 接通时只建立物理连接并开始握手。服务端收到并解析 `Se
 
 客户端的 [ClientReconnect](../Runtime/Scripts/Tcp/ClientReconnect.cs) 保存本次逻辑会话的地址和凭据，统一处理挂起、退避和取消。它请求 RpcClient 发起 TCP 握手；服务端是否接受凭据，由服务端已有的会话记录决定。
 
-- **临时断线。** Connection 清理自己的资源并触发断开回调。连接在通知外部订阅者前调用 `Session.Lost(this, reason)`。Session 比较传入的连接与自己的当前连接，仅在两者相同时进入挂起或永久关闭状态。外部 `Disconnected` 回调只收到断开原因。
+- **临时断线。** ConnectionBase 取消连接生命周期令牌，通知 RpcChannel 清理出站等待项。通道调用 `SessionLifetime.Lost`，只有当前连接的断开才能改变会话状态。随后才交付连接对外的 `Disconnected` 事件。端点在宿主线程交付会话事件。
 - **恢复成功。** 新的出站调用使用 Session 当前的 Connection，CallId 继续递增。旧请求的响应始终交给当初收包的 Connection；旧连接迟到的断开回调或心跳超时只清理旧连接。
 - **主动退出。** Unity 管理器停止接收新的主线程任务并释放托管端点。端点终止监听、拨号及恢复尝试，关闭握手中的连接和已拥有的 Session。重复进入关闭路径应当安全，关闭动作应能唤醒正在等待网络 I/O 的任务。
 

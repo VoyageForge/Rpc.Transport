@@ -206,14 +206,14 @@ namespace VoyageForge.Rpc.Transport
                 if (session.Closed.IsCompleted)
                 {
                     if (!sessions.Remove(session)) return;
-                    session.StateChanged -= Changed;
+                    session.Lifetime.Changed -= Changed;
                     Forget(session);
                     session.NotifyClosed();
                     Disconnected?.Invoke(session, session.Closed.Result);
                 }
                 else if (session.IsSuspended) HandleSuspension(session);
             }, token);
-            session.StateChanged += Changed;
+            session.Lifetime.Changed += Changed;
             if (session.IsSuspended || session.Closed.IsCompleted) Changed();
         }
 

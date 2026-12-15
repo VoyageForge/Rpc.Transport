@@ -175,7 +175,7 @@ namespace VoyageForge.Rpc.Transport
             }
 
             // Suspended 回调允许主动结束会话或释放端点。
-            if (disposed || state.Session.Closed.IsCompleted)
+            if (disposed || !state.Session.Lifetime.TryBeginResume())
             {
                 state.Attempt = null;
                 socket.Dispose();
@@ -219,13 +219,12 @@ namespace VoyageForge.Rpc.Transport
                     return;
                 }
                 ConfigureConnection(socket, state.Session.MaxFrameBytes);
-                state.Session.DispatchOnMainThread = DispatchOnMainThread;
-                state.Session.ValidateAttach(resume);
+                state.Session.Dispatcher.DispatchOnMainThread = DispatchOnMainThread;
+                state.Session.Lifetime.ValidateAttach(resume);
             }
             catch (Exception error)
             {
-                state.Attempt = null;
-                if (!resume) state.Session?.Dispose();
+                AbortServerHandshake(state, resume);
                 Reject(socket, CmdOp.ResumeRejected);
                 ReportError(error);
                 return;
@@ -245,7 +244,7 @@ namespace VoyageForge.Rpc.Transport
             {
                 try
                 {
-                    state.Session.Attach(socket, retentionMs, resume);
+                    state.Session.Lifetime.Attach(socket, retentionMs, resume);
                 }
                 catch (Exception error)
                 {
@@ -274,8 +273,13 @@ namespace VoyageForge.Rpc.Transport
         private void AbortServerHandshake(SavedSession state, bool resume)
         {
             state.Attempt = null;
-            if (resume) return;
+            if (resume)
+            {
+                state.Session.Lifetime.CancelResume();
+                return;
+            }
 
+            if (state.Session == null) return;
             unpublishedSessions.Remove(state.Session);
             state.Session.Dispose();
         }

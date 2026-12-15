@@ -80,6 +80,7 @@ namespace VoyageForge.Rpc.Transport.Tcp
         /// <summary>清除本次连接尝试，按当前退避间隔安排下次重试，再将后续间隔翻倍，最长 4 秒。</summary>
         internal void RetryAfterFailure()
         {
+            Session.Lifetime.CancelResume();
             _attempt = null;
             if (_disposed || !Session.AutoReconnect || !Session.IsSuspended) return;
             CancelDelay();
@@ -111,7 +112,7 @@ namespace VoyageForge.Rpc.Transport.Tcp
         internal void Reject()
         {
             _attempt = null;
-            Session.Terminate("RESUME_REJECTED");
+            Session.Lifetime.Terminate("RESUME_REJECTED");
         }
 
         private void CancelDelay()

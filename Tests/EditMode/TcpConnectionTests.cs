@@ -68,6 +68,24 @@ namespace VoyageForge.Rpc.Transport.Tests
             Assert.IsFalse(other.Closed.IsCompleted);
         }
 
+        [Test]
+        public void 物理断开通知之前结束旧通道上的等待并关闭直连会话()
+        {
+            using var connection = new MemoryConnection();
+            using var session = new Peer();
+            bool released = false;
+            connection.Disconnected += _ => released = session.State == RpcSessionState.Closed &&
+                session.Closed.IsCompleted;
+            session.Attach(connection);
+            var pending = session.InvokeAsync<int>(7, Array.Empty<byte>());
+            Assert.IsFalse(pending.IsCompleted);
+            connection.Close();
+            Assert.IsTrue(released);
+            Assert.IsTrue(SpinWait.SpinUntil(() => pending.IsCompleted, 1000));
+            Assert.Throws<RpcSessionException>(() => pending.GetAwaiter().GetResult());
+            Assert.IsFalse(session.IsSuspended);
+        }
+
         private static void WithConnection(Action<TcpConnection, NetworkStream> test)
         {
             var listener = new TcpListener(IPAddress.Loopback, 0);

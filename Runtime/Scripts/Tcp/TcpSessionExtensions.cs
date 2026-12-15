@@ -23,11 +23,11 @@ namespace VoyageForge.Rpc.Transport.Tcp
         {
             if (session == null) throw new ArgumentNullException(nameof(session));
             ct.ThrowIfCancellationRequested();
-            if (session.Closed.IsCompleted || session.IsConnected || session.IsSuspended)
+            if (session.State != RpcSessionState.Created)
                 throw new InvalidOperationException("只有尚未连接的新会话可以拨号。");
 
             var client = new TcpRpcClient<Session>(session.SessionKind, () => session) { CallerOwnsCandidate = true };
-            if (Interlocked.CompareExchange(ref session.DialOwner, client, null) != null)
+            if (!session.Lifetime.TryBeginConnect(client))
             {
                 client.Dispose();
                 throw new InvalidOperationException("当前会话已有拨号端点。");
@@ -43,15 +43,15 @@ namespace VoyageForge.Rpc.Transport.Tcp
 
             void Release()
             {
-                session.StateChanged -= SessionChanged;
+                session.Lifetime.Changed -= SessionChanged;
                 client.Released -= OnReleased;
                 client.Dispose();
-                Interlocked.CompareExchange(ref session.DialOwner, null, client);
+                session.Lifetime.CancelConnect(client);
             }
             void OnReleased(IDisposable _)
             {
-                session.StateChanged -= SessionChanged;
-                Interlocked.CompareExchange(ref session.DialOwner, null, client);
+                session.Lifetime.Changed -= SessionChanged;
+                session.Lifetime.CancelConnect(client);
                 done.TrySetCanceled();
             }
             void SessionChanged()
@@ -63,7 +63,7 @@ namespace VoyageForge.Rpc.Transport.Tcp
                 }
             }
             client.Released += OnReleased;
-            session.StateChanged += SessionChanged;
+            session.Lifetime.Changed += SessionChanged;
             // 首次连接成功后，调用方的取消令牌不再拥有会话。
             void Cancel()
             {

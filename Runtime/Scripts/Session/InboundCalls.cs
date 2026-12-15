@@ -8,12 +8,12 @@ namespace VoyageForge.Rpc.Transport
     /// <summary>本绑定收到的 RPC。按 CallId 处理取消，始终沿收到请求的连接回包。</summary>
     internal sealed class InboundCalls
     {
-        private readonly Session _owner;
+        private readonly RpcDispatcher _dispatcher;
         private readonly ConnectionBase _transport;
 
-        internal InboundCalls(Session owner, ConnectionBase transport)
+        internal InboundCalls(RpcDispatcher dispatcher, ConnectionBase transport)
         {
-            _owner = owner;
+            _dispatcher = dispatcher;
             _transport = transport;
         }
 
@@ -44,7 +44,7 @@ namespace VoyageForge.Rpc.Transport
                 requestLifetime = CancellationTokenSource.CreateLinkedTokenSource(sessionToken);
                 RegisterActiveCall(request.CallId, requestLifetime);
 
-                (success, body) = await _owner.ExecuteRequestAsync(request, requestLifetime.Token).ConfigureAwait(false);
+                (success, body) = await _dispatcher.ExecuteRequestAsync(request, requestLifetime.Token).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {

@@ -66,8 +66,8 @@ registry.Register(route); // route.MethodId 是编译期计算的登录方法编
 ### 每次请求如何执行
 
 1. **收齐一包。** `TcpConnection` 按帧头长度收齐数据，交付 `CmdOp | Payload`。握手完成后，端点选定 Session，该连接的接收回调从握手切换到 RPC 分发。[TCP 接收循环](../Runtime/Scripts/Tcp/TcpConnection.cs)
-2. **读取请求前缀。** `DispatchRpcAsync` 遇到 `RpcRequest` 时调用 `RpcWire.ReadRequest`。前 8 字节是 MethodId，接下来的 8 字节是 CallId，二者按大端读取。剩余字节作为 `Request<ReadOnlyMemory<byte>>.Data` 的切片交给下游，此时业务参数仍是序列化数据。[请求解码](../Runtime/Scripts/Session/Request.cs)
-3. **按方法取委托，按类型取实例。** InboundCalls 建立本次请求的取消作用域，随后由 `Session.ExecuteRequestAsync` 用 MethodId 查询注册表，普通后台方法执行 `descriptor.Handler(this, request, ct)`。登录对应的委托调用 `session.Local<AccountController>()`，后者通过 `LocalExecutor.Local<AccountController>()` 调用工厂，再用 `SetSession(this)` 将当前 Session 绑定给 RPC Controller。默认工厂每次创建新实例，所以示例将登录状态保存在会话黑板中。[入站分发](../Runtime/Scripts/Session/InboundCalls.cs) · [登录实现](../Samples~/BidirectionalSession/Server/AccountController.cs)
+2. **读取请求前缀。** `RpcChannel.DispatchRpcAsync` 遇到 `RpcRequest` 时调用 `RpcWire.ReadRequest`。前 8 字节是 MethodId，接下来的 8 字节是 CallId，二者按大端读取。剩余字节作为 `Request<ReadOnlyMemory<byte>>.Data` 的切片交给下游，此时业务参数仍是序列化数据。[请求解码](../Runtime/Scripts/Session/Request.cs)
+3. **按方法取委托，按类型取实例。** InboundCalls 建立本次请求的取消作用域，随后由 `RpcDispatcher.ExecuteRequestAsync` 用 MethodId 查询注册表，普通后台方法执行 `descriptor.Handler(session, request, ct)`。登录对应的委托调用 `session.Local<AccountController>()`，后者通过 `LocalExecutor.Local<AccountController>()` 调用工厂，再用 `SetSession(session)` 将当前 Session 绑定给 RPC Controller。默认工厂每次创建新实例，所以示例将登录状态保存在会话黑板中。[入站分发](../Runtime/Scripts/Session/InboundCalls.cs) · [登录实现](../Samples~/BidirectionalSession/Server/AccountController.cs)
 4. **还原参数并执行。** 生成的 `AccountController.DispatchLoginAsync` 用 MemoryPack 将 `packet.Data.Span` 反序列化为 Controller 自己的 `LoginRequest`，取出用户名和密码，再调用 `LoginAsync(user, password, ct)`。取消令牌来自接收端为这次调用创建的取消源。登录过程中可以反向调用客户端的 `WelcomeAsync`，接收循环会继续处理它的响应。
 5. **完成等待中的调用。** 服务端发送 `RpcResponse`，带回原 CallId、成功标志和结果或错误正文。发起端用 CallId 找到当前连接的等待项，按声明的返回类型解码并完成任务。若入站 MethodId 未注册，服务端返回 `METHOD_NOT_FOUND` 错误，流程不会进入 Controller。[响应处理](../Runtime/Scripts/Session/Response.cs)
 
@@ -76,4 +76,4 @@ registry.Register(route); // route.MethodId 是编译期计算的登录方法编
 
 ## 待实现
 
-Channel 用于单向更新，例如同步坐标。计划按通道和方向分配序号，按数量或时间回报接收统计（如 50 条或 10 秒先到）。TCP 上统计的是应用消息接收情况。广播的接收端选择、转发语义与操作编码仍待确定。
+这里规划的协议 Channel 与负责单条连接收发的内部类 `RpcChannel` 是两个概念。协议 Channel 用于单向更新，例如同步坐标。计划按通道和方向分配序号，按数量或时间回报接收统计（如 50 条或 10 秒先到）。TCP 上统计的是应用消息接收情况。广播的接收端选择、转发语义与操作编码仍待确定。

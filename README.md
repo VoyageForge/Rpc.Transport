@@ -26,6 +26,8 @@ bool confirmed = await session.CloseAsync();
 
 ## Session 生命周期
 
+通常用 `session.IsConnected` 判断能否发起远程调用。调试时可直接读取 `session.State`（`RpcSessionState`）。断线时 `Suspended` 表示等待恢复，`Reconnecting` 表示正在尝试接回原会话，两者的 `IsSuspended` 都为真。直到 `Closed` 才永久结束。[状态图与对象职责](Documentation/SessionArchitecture.md)
+
 派生 Session 可以覆写下表的 protected virtual 函数。界面或连接管理器可以订阅对应的实例事件。每个阶段先调用覆写函数，再调用该阶段的事件订阅者。覆写函数无需调用 base 来触发事件。
 
 | 时机 | 派生类回调 | 外部事件 |
@@ -147,14 +149,14 @@ connection.StartReceiving();
 await connection.SendAsync(packetToSend);
 ```
 
-每次重连都创建新的 `TcpConnection`。同一个逻辑 Session 可绑定多代连接，每条连接负责自己的在途调用和心跳，挂起时 `Session.Connection` 返回 `null`。[物理连接实现](Runtime/Scripts/Tcp/TcpConnection.cs)
+每次重连都创建新的 `TcpConnection`。同一个逻辑 Session 可绑定多代连接，每次接入都由新的 `RpcChannel` 管理在途调用和心跳，挂起时 `Session.Connection` 返回 `null`。[物理连接实现](Runtime/Scripts/Tcp/TcpConnection.cs)
 
 ## 断线恢复
 
 `server.Sessions` 包含已交付和恢复窗口内的会话。首次握手按 Kind 调用工厂并签发凭据；恢复时校验凭据与类型，接回原会话并跳过工厂调用。
 
 - `Connected` 交付新会话。意外断线或心跳超时时触发 `Suspended`，在途调用结束，挂起期间的新调用返回连接错误。业务请求不会自动重发。
-- 启用 AutoReconnect 后，主动连接端尝试恢复，失败后从 250 毫秒退避到最多 4 秒。握手成功后触发 `Resumed`。每条物理连接有独立的流、心跳、请求取消源和写锁。
+- 启用 AutoReconnect 后，主动连接端尝试恢复，失败后从 250 毫秒退避到最多 4 秒。握手成功后触发 `Resumed`。每次接入都使用独立的流、心跳、请求取消源和写锁。
 - 默认保留 30 秒，可通过 `retentionMilliseconds` 配置。失效凭据返回 `RESUME_REJECTED`；挂起超时返回 `RESUME_EXPIRED`。永久结束由 `Closed` 和 `Disconnected` 报告。端点交付关闭事件时移除记录。释放端点会立即清理握手中的套接字、挂起会话、定时器和重试。
 - `Session.Suspend()` 可用于演练临时断线。`Dispose()` 永久释放本端；在线对端收到 SessionClose 后永久释放，未收到通知时按恢复窗口回收。示例面板可依次点击「登录」「模拟断线」「查询用户」验证状态保留。
 
@@ -163,10 +165,10 @@ await connection.SendAsync(packetToSend);
 ### 从哪里读代码
 
 - **客户端**：`Start(ip, port, key)` 在 TCP 连上后发送 SessionOpen。空 key 申请新会话；传入此前的 `session.ReconnectKey` 可接回服务端会话。自动重连沿用原客户端对象；换一个客户端端点时会创建新的本地对象。[客户端代码](Runtime/Scripts/Session/RpcClient.cs)
-- **收帧**：TCP 读循环始终交付完整包。握手阶段由 SessionHandshake 接收 SessionOpen、应答和心跳；确认并激活后，同一连接的接收回调切换到业务分发。[握手](Runtime/Scripts/Session/SessionHandshake.cs) · [业务分发](Runtime/Scripts/Abstractions/ConnectionBase.cs)
+- **收帧**：TCP 读循环始终交付完整包。握手阶段由 SessionHandshake 接收 SessionOpen、应答和心跳；确认并激活后，同一连接的接收回调切换到业务分发。[握手](Runtime/Scripts/Session/SessionHandshake.cs) · [业务分发](Runtime/Scripts/Session/RpcChannel.cs)
 - **服务端**：SessionOpen 分支选中 `HandleSessionOpen`，在宿主线程创建或恢复会话并回复 SessionReady。客户端收到确认后才交付可用的 Session。[服务端代码](Runtime/Scripts/Session/RpcServer.cs)
-- **socket 释放**：端点在 `WaitForSocket` 中跟踪连接或握手中的 socket，超时、失败或端点退出时负责关闭。绑定后由 TcpConnection 串行读写，关闭时由 ConnectionBase 清理本连接的请求并通知 Session。服务端握手确认期间，端点还保留未交付的新 Session，确认失败时一并释放。[端点事件与释放](Runtime/Scripts/Session/RpcPeer.cs)
-- **请求编号**：`Session.InvokeAsync` 给出站请求分配 CallId。发出请求的 Connection 负责等待它的响应。断线恢复后 Session 继续编号，旧连接的等待项随断线结束。[Session](Runtime/Scripts/Session/Session.cs) · [请求发送](Runtime/Scripts/Session/OutboundCalls.cs)
+- **socket 释放**：端点在 `WaitForSocket` 中跟踪连接或握手中的 socket，超时、失败或端点退出时负责关闭。绑定后由 TcpConnection 串行读写，关闭时由 RpcChannel 清理本连接的请求并通知 SessionLifetime。服务端握手确认期间，端点还保留未交付的新 Session，确认失败时一并释放。[端点事件与释放](Runtime/Scripts/Session/RpcPeer.cs)
+- **请求编号**：`Session.InvokeAsync` 通过 RpcDispatcher 给出站请求分配 CallId。发出请求的 RpcChannel 负责等待它的响应。断线恢复后 Session 继续编号，旧连接的等待项随断线结束。[Session](Runtime/Scripts/Session/Session.cs) · [请求发送](Runtime/Scripts/Session/OutboundCalls.cs)
 
 恢复凭据允许持有者接回原会话。现有 TCP 传输是明文，请在可信网络或加密隧道中使用；凭据仅存于内存，服务端重启后失效。
 

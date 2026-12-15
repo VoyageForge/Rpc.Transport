@@ -7,27 +7,38 @@ namespace VoyageForge.Rpc.Transport
 {
     public abstract partial class Session
     {
-        private bool _closing;
-        private bool _peerClosing;
-        private Task<bool> _closeTask;
-        private TaskCompletionSource<bool> _acknowledged;
-        internal Func<Task> ResumeClient;
-        internal object DialOwner;
+        /// <summary>逻辑会话的当前状态。重连期间仍在原恢复窗口内。</summary>
+        public RpcSessionState State => Lifetime.State;
+        public ConnectionBase Connection => Lifetime.Channel?.Connection;
+        public bool IsConnected => Connection != null;
+        public bool IsSuspended => Lifetime.IsSuspended;
+        public Task<string> Closed => Lifetime.Closed;
+        public string LastSuspensionReason => Lifetime.LastSuspensionReason;
 
-        /// <summary>客户端是否在意外断线后自动拨号。默认关闭，手动恢复独立于此开关。</summary>
+        /// <summary>客户端的恢复凭据，请勿记录到日志。</summary>
+        public string ReconnectKey => Lifetime.ReconnectKey;
+
+        /// <summary>断线后是否自动重连，默认关闭。</summary>
         public bool AutoReconnect
         {
-            get => _autoReconnect;
-            set
-            {
-                _autoReconnect = value;
-                if (value && IsSuspended && ResumeClient != null) StateChanged?.Invoke();
-            }
+            get => Lifetime.AutoReconnect;
+            set => Lifetime.AutoReconnect = value;
         }
-        private volatile bool _autoReconnect;
 
-        /// <summary>最近一次进入恢复窗口的传输断开原因；尚未挂起时为 null。</summary>
-        public string LastSuspensionReason { get; private set; }
+        /// <summary>主动连接时提交给服务端的稳定路由名。使用 Session.ConnectAsync 的派生类需要指定。</summary>
+        public virtual string SessionKind => null;
+
+        /// <summary>临时断开可恢复的会话。</summary>
+        public void Suspend() => Lifetime.Suspend();
+
+        /// <summary>用原凭据立即尝试恢复挂起的客户端会话。</summary>
+        public Task ReconnectAsync() => Lifetime.ReconnectAsync();
+
+        /// <summary>请求双方结束会话。两秒内收到对端确认返回 true。</summary>
+        public Task<bool> CloseAsync() => Lifetime.CloseAsync();
+
+        /// <summary>永久结束本地会话，在线时尽力通知对端。</summary>
+        public void Dispose() => Lifetime.Dispose();
 
         /// <summary>首次连接就绪，此时可以调用远端接口。</summary>
         public event Action Connected;
@@ -63,7 +74,6 @@ namespace VoyageForge.Rpc.Transport
 
         // 已交付会话由端点在宿主线程通知；直接 Attach 或未连接的实例使用创建时的上下文。
         private readonly SynchronizationContext creationContext = SynchronizationContext.Current;
-        private bool hostDeliversClose;
         private readonly Queue<Action> lifecycleNotifications = new Queue<Action>();
         private bool deliveringLifecycle;
         private bool closeDelivered;
@@ -99,12 +109,11 @@ namespace VoyageForge.Rpc.Transport
             }
         }
 
-        private void DeliverUnhostedClose()
+        internal void DeliverUnhostedClose(bool defer)
         {
-            if (hostDeliversClose) return;
-            if (creationContext != null && (creationContext != SynchronizationContext.Current || Monitor.IsEntered(_connectionGate)))
+            if (creationContext != null && (creationContext != SynchronizationContext.Current || defer))
                 creationContext.Post(_ => NotifyClosed(), null);
-            else if (Monitor.IsEntered(_connectionGate))
+            else if (defer)
                 ThreadPool.QueueUserWorkItem(_ => NotifyClosed());
             else NotifyClosed();
         }
@@ -132,78 +141,6 @@ namespace VoyageForge.Rpc.Transport
                 try { listener(value); }
                 catch (Exception e) { System.Diagnostics.Trace.TraceError(e.ToString()); }
             }
-        }
-
-        /// <summary>主动连接时提交给服务端的稳定路由名。使用 Session.ConnectAsync 的派生类需要指定。</summary>
-        public virtual string SessionKind => null;
-
-        /// <summary>用原凭据和介绍立即尝试恢复挂起的客户端会话，成功后仍使用本实例。</summary>
-        public Task ReconnectAsync()
-        {
-            var resume = ResumeClient;
-            if (!IsSuspended || resume == null)
-                throw new InvalidOperationException("只有挂起的客户端会话可以发起恢复。");
-            return resume();
-        }
-
-        /// <summary>请求双方结束会话。收到对端确认返回 true，未连接、连接中断或两秒内未确认返回 false。</summary>
-        public Task<bool> CloseAsync()
-        {
-            lock (_connectionGate)
-            {
-                if (_closeTask != null) return _closeTask;
-                if (_disposed || _closing || _connection == null)
-                {
-                    Terminate("CONNECTION_CLOSED");
-                    return Task.FromResult(false);
-                }
-                _closing = true;
-                _acknowledged = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-                return _closeTask = FinishCloseAsync(_connection, _acknowledged.Task);
-            }
-        }
-
-        private async Task<bool> FinishCloseAsync(ConnectionBase connection, Task<bool> ack)
-        {
-            try
-            {
-                var deadline = Task.Delay(2000);
-                var sent = SendControlAsync(connection, CmdOp.SessionClose);
-                if (await Task.WhenAny(sent, deadline).ConfigureAwait(false) != sent || !await sent.ConfigureAwait(false)) return false;
-                return await Task.WhenAny(ack, deadline).ConfigureAwait(false) == ack && await ack.ConfigureAwait(false);
-            }
-            finally { Terminate("CONNECTION_CLOSED"); }
-        }
-
-        // 关闭期间的网络故障按“未确认”处理。超时关闭底层连接后也会观察迟到的写异常。
-        private static async Task<bool> SendControlAsync(ConnectionBase connection, CmdOp op)
-        {
-            try { await connection.SendAsync(op, null).ConfigureAwait(false); return true; }
-            catch (Exception) { return false; }
-        }
-
-        /// <summary>只接受当前物理连接上的关闭握手，旧连接不能终止已恢复的会话。</summary>
-        internal async Task ReceiveCloseAsync(ConnectionBase connection, CmdOp op)
-        {
-            lock (_connectionGate)
-            {
-                if (_disposed || _connection != connection) return;
-                if (op == CmdOp.SessionClosed)
-                {
-                    _acknowledged?.TrySetResult(true);
-                    return;
-                }
-                _closing = true;
-                _peerClosing = true;
-            }
-            try
-            {
-                var reply = SendControlAsync(connection, CmdOp.SessionClosed);
-                await Task.WhenAny(reply, Task.Delay(2000)).ConfigureAwait(false);
-                // 两端同时发起关闭时，对端的关闭请求也表明它已进入终态。
-                _acknowledged?.TrySetResult(true);
-            }
-            finally { Terminate("PEER_CLOSED"); }
         }
     }
 }
