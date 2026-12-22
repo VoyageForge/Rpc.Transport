@@ -13,7 +13,7 @@ namespace VoyageForge.Rpc.Transport.Unity
     /// <summary>管理组件本次启用期间的 TCP 端点，在 Unity 主线程派发网络事件。</summary>
     [DefaultExecutionOrder(-1000)]
     [DisallowMultipleComponent]
-    public sealed class RpcUnityDispatcher : MonoBehaviour, Clients.IRpcPeerHost
+    public sealed class RpcUnityDispatcher : MonoBehaviour
     {
         /// <summary>本组件生命周期内创建、需要在禁用或退出时统一释放的端点集合。</summary>
         private readonly RpcLifetimeRegistry registry = new RpcLifetimeRegistry();
@@ -51,7 +51,10 @@ namespace VoyageForge.Rpc.Transport.Unity
         private static void ResetQuitFlag()
         {
             quitting = false;
-            Clients.RpcClientRuntime.GetHost = () => Application.isPlaying ? Instance : null;
+            RpcEventQueue.AttachHost = (endpoint, events) =>
+            {
+                if (Application.isPlaying) Instance.Attach(endpoint, events);
+            };
         }
 
         private void Awake()
@@ -67,15 +70,13 @@ namespace VoyageForge.Rpc.Transport.Unity
         }
 
         /// <summary>连接在主线程接入派发器，退出播放或脚本重载时统一释放。</summary>
-        void Clients.IRpcPeerHost.Attach<T>(RpcPeer<T> peer) => Attach(peer);
-
-        internal void Attach<T>(RpcPeer<T> peer) where T : Session
+        internal void Attach(IDisposable endpoint, RpcEventQueue events)
         {
             if (!isActiveAndEnabled || quitting) throw new InvalidOperationException("RPC 派发器已关闭。");
-            peer.PostToHost = Post;
-            peer.DispatchOnMainThread = EnqueueRpcAsync;
-            registry.Register(peer);
-            peer.Released += registry.Unregister;
+            events.PostToHost = Post;
+            events.DispatchOnMainThread = EnqueueRpcAsync;
+            registry.Register(endpoint);
+            events.Released += registry.Unregister;
         }
 
         /// <summary>接收线程只提交就绪事件。禁用后停止接收，端点关闭会取消待执行请求。</summary>

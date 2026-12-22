@@ -84,15 +84,15 @@ namespace VoyageForge.Rpc.Transport.Tests
             using var wire = new HandshakeConnection();
             var first = new object();
             var second = new object();
-            Assert.IsTrue(local.Lifetime.TryBeginConnect(first));
-            Assert.IsFalse(local.Lifetime.TryBeginConnect(second));
-            local.Lifetime.CancelConnect(first);
-            Assert.IsTrue(local.Lifetime.TryBeginConnect(second));
-            local.Lifetime.CancelConnect(first);
+            Assert.IsTrue(local.TryBeginConnect(first));
+            Assert.IsFalse(local.TryBeginConnect(second));
+            local.CancelConnect(first);
+            Assert.IsTrue(local.TryBeginConnect(second));
+            local.CancelConnect(first);
             Assert.AreEqual(RpcSessionState.Connecting, local.State);
-            Assert.Throws<InvalidOperationException>(() => local.Lifetime.Attach(wire, 30000, false, first));
+            Assert.Throws<InvalidOperationException>(() => local.Attach(wire, 30000, false, first));
             Assert.IsNull(local.Connection);
-            local.Lifetime.CancelConnect(second);
+            local.CancelConnect(second);
             Assert.AreEqual(RpcSessionState.Created, local.State);
         }
 
@@ -204,7 +204,7 @@ namespace VoyageForge.Rpc.Transport.Tests
 
             client.Start(server.Start(Loopback));
             Until(() => local.IsConnected && server.Sessions.Count == 1, Poll);
-            var first = local.Lifetime.Channel;
+            var first = local.Channel;
             var proxy = local.Remote<Func<Task<int>>>();
             local.Suspend();
             Until(() => server.Sessions[0].IsSuspended && states.Count == 2, Poll);
@@ -212,9 +212,9 @@ namespace VoyageForge.Rpc.Transport.Tests
             local.AutoReconnect = true;
             Until(() => local.IsConnected && states.Count >= 4, Poll);
 
-            Assert.AreNotSame(first, local.Lifetime.Channel);
+            Assert.AreNotSame(first, local.Channel);
             Assert.AreSame(proxy, local.Remote<Func<Task<int>>>());
-            local.Lifetime.ReceiveCloseAsync(first).GetAwaiter().GetResult();
+            local.ReceiveCloseAsync(first).GetAwaiter().GetResult();
             Assert.IsTrue(local.IsConnected);
             client.Stop();
             CollectionAssert.AreEqual(new[]
@@ -449,7 +449,7 @@ namespace VoyageForge.Rpc.Transport.Tests
                 Assert.IsNotNull(restoredConnection);
                 Assert.AreNotSame(oldConnection, restoredConnection);
                 // 旧连接的迟到通知不得清掉刚刚恢复的连接。
-                outbound.Lifetime.Lost(oldConnection, "CONNECTION_LOST");
+                outbound.Lost(oldConnection, "CONNECTION_LOST");
                 Assert.AreSame(restoredConnection, outbound.Connection);
                 Assert.AreSame(proxy, outbound.Remote<Func<Task<int>>>());
                 Assert.IsFalse(outbound.Closed.IsCompleted);

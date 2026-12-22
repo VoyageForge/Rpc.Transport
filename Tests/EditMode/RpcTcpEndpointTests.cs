@@ -11,6 +11,37 @@ namespace VoyageForge.Rpc.Transport.Tests
 {
     public sealed class RpcTcpEndpointTests
     {
+        [Test]
+        public void 无参数契约也生成本机入口且无宿主时不需要轮询()
+        {
+            int port;
+            using (var server = QuickPingServer.Start(0))
+            {
+                port = server.LocalEndpoint.Port;
+                using var timeout = new CancellationTokenSource(5000);
+                using var client = QuickPingClient.ConnectAsync(port, timeout.Token).GetAwaiter().GetResult();
+                Assert.AreEqual("QuickPing", client.SessionKind);
+                Assert.IsTrue(client.IsConnected);
+                var call = client.PingAsync();
+                Assert.IsTrue(call.Wait(5000));
+                Assert.AreEqual(42, call.Result);
+                Assert.IsTrue(client.FlushAsync().Wait(5000));
+            }
+            using var again = QuickPingServer.Start(port);
+            Assert.AreEqual(port, again.LocalEndpoint.Port);
+        }
+
+        [Test]
+        public void 快捷客户端拒绝无效端口并响应首次连接取消()
+        {
+            Assert.Throws<ArgumentOutOfRangeException>(() => QuickPingClient.ConnectAsync(0).GetAwaiter().GetResult());
+            using var server = QuickPingServer.Start(0);
+            var canceled = new CancellationToken(true);
+            Assert.Catch<OperationCanceledException>(() =>
+                QuickPingClient.ConnectAsync(server.LocalEndpoint.Port, canceled).GetAwaiter().GetResult());
+            Assert.IsEmpty(server.Sessions);
+        }
+
         private sealed class Peer : Session
         {
             public Peer() : base(Registry()) { }

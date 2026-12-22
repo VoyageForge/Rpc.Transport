@@ -18,10 +18,9 @@ namespace VoyageForge.Rpc.Transport
         Closed
     }
 
-    /// <summary>每个逻辑会话唯一的状态写入方。端点负责拨号和接入策略，通道只报告物理断开。</summary>
-    internal sealed class SessionLifetime : IDisposable
+    // 会话自己维护状态和当前通道。只有本文件负责状态迁移。
+    public abstract partial class Session
     {
-        private readonly Session _owner;
         private readonly object _gate = new object();
         private RpcSessionState _state = RpcSessionState.Created;
         private RpcChannel _channel;
@@ -36,20 +35,23 @@ namespace VoyageForge.Rpc.Transport
         private readonly TaskCompletionSource<string> _closed =
             new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        internal SessionLifetime(Session owner) => _owner = owner;
-
         // 端点在宿主线程交付挂起和终止事件，先订阅再检查当前状态，避免漏掉立即断线。
         internal event Action Changed;
-        internal Task<string> Closed => _closed.Task;
-        internal string ReconnectKey { get; private set; }
-        internal string LastSuspensionReason { get; private set; }
+        /// <summary>永久关闭时完成，结果是关闭原因。</summary>
+        public Task<string> Closed => _closed.Task;
+        /// <summary>客户端的恢复凭据，请勿记录到日志。</summary>
+        public string ReconnectKey { get; private set; }
+        /// <summary>上次连接中断的原因。</summary>
+        public string LastSuspensionReason { get; private set; }
 
-        internal RpcSessionState State
+        /// <summary>逻辑会话的当前阶段。</summary>
+        public RpcSessionState State
         {
             get { lock (_gate) return _state; }
         }
 
-        internal bool IsSuspended
+        /// <summary>正在等待恢复或已开始恢复握手。</summary>
+        public bool IsSuspended
         {
             get { lock (_gate) return _state == RpcSessionState.Suspended || _state == RpcSessionState.Reconnecting; }
         }
@@ -62,7 +64,8 @@ namespace VoyageForge.Rpc.Transport
             }
         }
 
-        internal bool AutoReconnect
+        /// <summary>断线后是否自动重连，默认关闭。</summary>
+        public bool AutoReconnect
         {
             get => _autoReconnect;
             set
@@ -95,7 +98,8 @@ namespace VoyageForge.Rpc.Transport
             }
         }
 
-        internal Task ReconnectAsync()
+        /// <summary>用原凭据恢复挂起的客户端会话。</summary>
+        public Task ReconnectAsync()
         {
             Func<Task> resume;
             lock (_gate)
@@ -132,7 +136,7 @@ namespace VoyageForge.Rpc.Transport
         private (int Idle, int Timeout) CheckAttachState(bool resume, object dialOwner)
         {
             if (_state == RpcSessionState.Closed || _state == RpcSessionState.Closing)
-                throw new ObjectDisposedException(_owner.GetType().Name);
+                throw new ObjectDisposedException(GetType().Name);
             var expected = resume ? RpcSessionState.Reconnecting :
                 dialOwner != null ? RpcSessionState.Connecting : RpcSessionState.Created;
             if (_state != expected || _dialOwner != dialOwner)
@@ -142,8 +146,8 @@ namespace VoyageForge.Rpc.Transport
                 Terminate("RESUME_EXPIRED");
                 throw new InvalidOperationException("会话恢复窗口已结束。");
             }
-            _owner.Dispatcher.Validate();
-            var heartbeat = _owner.Heartbeat;
+            Dispatcher.Validate();
+            var heartbeat = Heartbeat;
             if (heartbeat.Idle <= 0 || heartbeat.Timeout <= 0)
                 throw new InvalidOperationException("心跳配置必须为正数。");
             return heartbeat;
@@ -158,7 +162,7 @@ namespace VoyageForge.Rpc.Transport
             {
                 var heartbeat = CheckAttachState(resume, dialOwner);
                 var previous = _state;
-                var channel = new RpcChannel(connection, this, _owner.Dispatcher);
+                var channel = new RpcChannel(connection, this);
                 // 自定义传输可能在启动时同步交付首包，允许首包中的反向调用。
                 _channel = channel;
                 _state = RpcSessionState.Connected;
@@ -186,13 +190,14 @@ namespace VoyageForge.Rpc.Transport
             }
         }
 
-        internal void Suspend()
+        /// <summary>临时断开可恢复的会话。</summary>
+        public void Suspend()
         {
             ConnectionBase connection;
             lock (_gate)
             {
                 if (_state == RpcSessionState.Closed || _state == RpcSessionState.Closing)
-                    throw new ObjectDisposedException(_owner.GetType().Name);
+                    throw new ObjectDisposedException(GetType().Name);
                 if (_retentionMs == 0) throw new InvalidOperationException("当前会话未启用恢复。");
                 connection = _channel?.Connection;
             }
@@ -233,7 +238,8 @@ namespace VoyageForge.Rpc.Transport
             timer.Change(_retentionMs, Timeout.Infinite);
         }
 
-        internal Task<bool> CloseAsync()
+        /// <summary>请求双方结束会话。两秒内收到确认返回 true。</summary>
+        public Task<bool> CloseAsync()
         {
             lock (_gate)
             {
@@ -297,14 +303,14 @@ namespace VoyageForge.Rpc.Transport
                 _expiry = null;
                 channel = _channel;
                 _channel = null;
-                if (_retentionMs > 0) _owner.Blackboard.Clear();
+                if (_retentionMs > 0) Blackboard.Clear();
                 _closed.TrySetResult(reason);
             }
 
             channel?.Connection.Close(reason);
             Changed?.Invoke();
             Changed = null;
-            if (_retentionMs == 0) _owner.DeliverUnhostedClose(Monitor.IsEntered(_gate));
+            if (_retentionMs == 0) DeliverUnhostedClose(Monitor.IsEntered(_gate));
         }
     }
 }

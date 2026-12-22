@@ -1,0 +1,9 @@
+<Project>
+  <!-- 两个仓库可以并列放在应用的子目录里。避免应用 SDK 重复编译包内的 Unity 脚本。 -->
+  <ItemGroup>
+    <Compile Remove="$(MSBuildThisFileDirectory)../**/*.cs;$(MSBuildThisFileDirectory)../../Rpc.Executor/**/*.cs" />
+    <ProjectReference Include="$(MSBuildThisFileDirectory)VoyageForge.Rpc.Transport.csproj" />
+    <PackageReference Include="MemoryPack" Version="1.22.0" />
+    <Analyzer Include="$(MSBuildThisFileDirectory)../Runtime/Analyzers/Rpc.Transport.CodeGen.dll" />
+  </ItemGroup>
+</Project>

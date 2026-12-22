@@ -34,6 +34,31 @@ namespace VoyageForge.Rpc.Transport.Tests
             yield return null;
         }
 
+        [UnityTest]
+        public IEnumerator 生成的服务端和客户端只需端口即可调用主线程方法()
+        {
+            Assert.IsNull(UnityEngine.Object.FindObjectOfType<TcpRpcServerHost>());
+            int main = Thread.CurrentThread.ManagedThreadId;
+            IPEndPoint address;
+            using (var server = ThreadProbeServer.Start(0))
+            {
+                address = server.LocalEndpoint;
+                Assert.AreEqual(IPAddress.Loopback, address.Address);
+                using var timeout = new CancellationTokenSource(5000);
+                var connect = ThreadProbeClient.ConnectAsync(address.Port, timeout.Token);
+                while (!connect.IsCompleted && !timeout.IsCancellationRequested) yield return null;
+                Assert.IsTrue(connect.IsCompleted);
+                using var client = connect.GetAwaiter().GetResult();
+                Assert.AreEqual(RpcSessionState.Connected, client.State);
+                Assert.AreSame(client, client.Remote<IThreadProbeApi>());
+                var echo = client.EchoAsync("main=");
+                while (!echo.IsCompleted && !timeout.IsCancellationRequested) yield return null;
+                Assert.IsTrue(echo.IsCompleted);
+                Assert.AreEqual("main=" + main, echo.GetAwaiter().GetResult());
+            }
+            AssertReusable(address);
+        }
+
         /// <summary>客户端场景无需服务端组件，也无需轮询客户端。派发器关闭时释放客户端。</summary>
         [UnityTest]
         public IEnumerator 独立客户端无需场景服务端宿主()

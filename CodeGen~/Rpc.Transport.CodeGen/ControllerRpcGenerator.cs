@@ -79,7 +79,7 @@ namespace VoyageForge.Rpc.CodeGen
         private static void EmitFormatter(GeneratorExecutionContext context, ReferenceSymbols references,
             INamedTypeSymbol symbol, ClassDeclarationSyntax dto, Location origin)
         {
-            var emitter = new RpcDtoGeneratorContext(context.CancellationToken, ((CSharpParseOptions)context.ParseOptions).LanguageVersion);
+            var emitter = new RpcDtoGeneratorContext(context.CancellationToken, (CSharpParseOptions)context.ParseOptions);
             var meta = new TypeMeta(symbol, references);
             bool valid = meta.Validate(dto, emitter, unionFormatter: false);
             var body = new StringBuilder();

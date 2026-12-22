@@ -10,11 +10,11 @@ namespace VoyageForge.Rpc.Transport.Unity
 
         protected virtual void ConfigureSessions(RpcServer server) { }
 
-        protected void Track<T>(RpcPeer<T> endpoint) where T : Session
+        protected void Track(RpcServer endpoint)
         {
             if (!isActiveAndEnabled) throw new InvalidOperationException("服务端宿主已停用。");
             owned.Register(endpoint);
-            endpoint.Released += owned.Unregister;
+            endpoint.Events.Released += owned.Unregister;
         }
 
         protected virtual void OnEnable() => owned.Enable();

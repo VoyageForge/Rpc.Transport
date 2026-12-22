@@ -3,7 +3,9 @@
 ## 未发布
 
 - 新增只读 `Session.State`，可区分首次拨号、在线、挂起、重连和关闭阶段。
-- 会话生命周期、RPC 分发和每条连接的收发状态分别由包内对象管理。保留原有业务入口、生命周期回调和 TCP v6 帧格式。
+- 新增单接口客户端和服务端生成入口，以及 Unity 和 .NET 10 共用的 Echo 示例。只填端口即可在本机启动、握手和调用。
+- Session 自己管理生命周期，RpcClient 负责断线恢复，沿用 TCP v6 帧格式和既有会话回调。
+- 移除公开的 `RpcPeer<TSession>` 基类。引用该类型的代码请改用 `RpcServer` 或 `RpcClient<TSession>`，仅用于释放的引用可用 `IDisposable`。场景宿主的 `Track` 接受 `RpcServer`。
 
 ## 0.7.0
 

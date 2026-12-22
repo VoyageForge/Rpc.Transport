@@ -10,7 +10,7 @@ namespace VoyageForge.Rpc.Transport.Unity
     public class TcpRpcServerHost : RpcServerHost
     {
         [SerializeField, Min(1), Tooltip("每个握手等待阶段的超时（毫秒）")]
-        private int handshakeTimeoutMilliseconds = RpcPeer<Session>.DefaultHandshakeTimeoutMilliseconds;
+        private int handshakeTimeoutMilliseconds = RpcServer.DefaultHandshakeTimeoutMilliseconds;
 
         private static TcpRpcServerHost instance;
         public static TcpRpcServerHost Instance => instance != null ? instance :
@@ -41,7 +41,7 @@ namespace VoyageForge.Rpc.Transport.Unity
                 server.HandshakeTimeoutMilliseconds = handshakeTimeoutMilliseconds;
                 Track(server);
                 ConfigureSessions(server);
-                RpcUnityDispatcher.Instance.Attach(server);
+                RpcUnityDispatcher.Instance.Attach(server, server.Events);
                 return server;
             }
             catch

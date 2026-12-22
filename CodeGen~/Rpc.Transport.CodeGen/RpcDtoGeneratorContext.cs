@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using System.Linq;
 using System.Threading;
 using MemoryPack.Generator;
 using Microsoft.CodeAnalysis;
@@ -14,47 +15,23 @@ namespace VoyageForge.Rpc.CodeGen
     {
         private readonly List<Diagnostic> diagnostics = new List<Diagnostic>();
 
-        /// <summary>构造一个生成器上下文。</summary>
-        /// <param name="cancellationToken">生成过程被取消时用于中断。</param>
-        /// <param name="languageVersion">目标语言版本（Unity 2022.3 为 C# 9）。</param>
-        public RpcDtoGeneratorContext(CancellationToken cancellationToken, LanguageVersion languageVersion)
+        public RpcDtoGeneratorContext(CancellationToken cancellationToken, CSharpParseOptions options)
         {
             CancellationToken = cancellationToken;
-            LanguageVersion = languageVersion;
+            LanguageVersion = options.LanguageVersion;
+            // 读取被编译的业务程序集，而非运行分析器的 SDK。
+            var symbols = options.PreprocessorSymbolNames;
+            IsNet7OrGreater = symbols.Contains("NET7_0_OR_GREATER");
+            IsNet10OrGreater = symbols.Contains("NET10_0_OR_GREATER");
+            IsUnityCompilation = symbols.Contains("UNITY_5_3_OR_NEWER");
         }
 
-        /// <inheritdoc />
         public CancellationToken CancellationToken { get; }
-
-        /// <inheritdoc />
         public LanguageVersion LanguageVersion { get; }
-
-        /// <summary>目标运行时是否是 .NET 7+。Unity 固定 false。</summary>
-        public bool IsNet7OrGreater => false;
-
-        /// <summary>
-        /// 目标运行时是否是 .NET 10+。
-        ///
-        /// <para>
-        /// MemoryPack.Generator 1.22.0 起把 .NET 10 的差异（例如新的泛型/反射 API）也纳入分支，
-        /// 因此 <see cref="IGeneratorContext"/> 新增了本成员。Unity 2022.3 / Unity 6 都跑在
-        /// .NET Standard 2.1（Mono / IL2CPP）上，永远不是 .NET 10，固定返回 false。
-        /// </para>
-        /// </summary>
-        public bool IsNet10OrGreater => false;
-
-        /// <summary>是否走 Unity 专用分支。固定 false，与工程内官方 analyzer 行为一致。</summary>
+        public bool IsNet7OrGreater { get; }
+        public bool IsNet10OrGreater { get; }
         public bool IsForUnity => false;
-
-        /// <summary>
-        /// 当前是否由 Unity 编译器触发（MemoryPack.Generator 1.22.0 新增成员）。
-        ///
-        /// <para>
-        /// 本生成器只在 Unity 的项目编译期间被 Roslyn 加载，因此这里恒为 true；
-        /// MemoryPack 会据此选择对 Unity 的 Mono/IL2CPP 更友好的生成形态。
-        /// </para>
-        /// </summary>
-        public bool IsUnityCompilation => true;
+        public bool IsUnityCompilation { get; }
 
         /// <summary>收集到的诊断（调用方负责上报）。</summary>
         public IReadOnlyList<Diagnostic> Diagnostics => diagnostics;

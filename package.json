@@ -9,6 +9,11 @@
   },
   "samples": [
     {
+      "displayName": "三行跑通 Echo",
+      "description": "导入后点击 Play，在当前场景通过本机 TCP 完成第一次调用，控制台输出 Hello World。",
+      "path": "Samples~/Echo"
+    },
+    {
       "displayName": "双向 Session 基础示例",
       "description": "演示根命名空间 Session、生成的 Session 构造函数和 API Proxy，以及同一 TCP 连接上的双向 RPC。需要 Rpc.Executor。",
       "path": "Samples~/BidirectionalSession"

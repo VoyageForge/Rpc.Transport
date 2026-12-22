@@ -127,3 +127,8 @@ CodeGen~/**/obj/
 # -----------------------------------------------------------------------------
 !CodeGen~/**/*.csproj
 !CodeGen~/**/*.sln
+
+# 独立 .NET 工程
+!DotNet~/**/*.csproj
+DotNet~/**/bin/
+DotNet~/**/obj/

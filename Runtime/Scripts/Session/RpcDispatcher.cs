@@ -50,7 +50,7 @@ namespace VoyageForge.Rpc.Transport
 
         private Task<TResult> SendAsync<TResult>(ulong methodId, long callId, byte[] body, CancellationToken ct)
         {
-            var channel = _session.Lifetime.Channel;
+            var channel = _session.Channel;
             if (channel == null) return Task.FromException<TResult>(new IOException("Session 当前没有可用连接。"));
             return channel.SendAsync<TResult>(methodId, callId, body, ct);
         }

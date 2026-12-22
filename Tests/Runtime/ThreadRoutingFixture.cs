@@ -3,6 +3,19 @@ using System.Threading.Tasks;
 
 namespace VoyageForge.Rpc.Transport.Tests
 {
+    [RpcInterface]
+    public partial interface IQuickPingApi
+    {
+        Task<int> PingAsync();
+        Task FlushAsync(CancellationToken ct = default);
+    }
+
+    public sealed partial class QuickPingController : RpcControllerBase, IQuickPingApi
+    {
+        public Task<int> PingAsync() => Task.FromResult(42);
+        public Task FlushAsync(CancellationToken ct) => Task.CompletedTask;
+    }
+
     [RpcInterface("ThreadProbe")]
     public partial interface IThreadProbeApi
     {

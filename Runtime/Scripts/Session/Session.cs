@@ -11,7 +11,6 @@ namespace VoyageForge.Rpc.Transport
     /// <summary>可接管消息连接的双向 RPC Session。网络路由只使用 MethodId，业务 Payload 使用 MemoryPack。</summary>
     public abstract partial class Session : IDisposable
     {
-        internal SessionLifetime Lifetime { get; }
         internal RpcDispatcher Dispatcher { get; }
 
         /// <summary>默认允许的单帧最大负载长度：1 MiB。</summary>
@@ -29,7 +28,6 @@ namespace VoyageForge.Rpc.Transport
             if (maxFrameBytes <= 0) throw new ArgumentOutOfRangeException(nameof(maxFrameBytes));
             MaxFrameBytes = maxFrameBytes;
             Dispatcher = new RpcDispatcher(this, registry);
-            Lifetime = new SessionLifetime(this);
         }
 
         /// <summary>当前 Session 独有的应用上下文存储。RPC 框架不解释其中的键和值，也不内置鉴权。</summary>
@@ -112,7 +110,7 @@ namespace VoyageForge.Rpc.Transport
         /// <summary>接管一条消息连接，启动 RPC 收发与心跳。</summary>
         public void Attach(ConnectionBase connection)
         {
-            Lifetime.Attach(connection, 0, false);
+            Attach(connection, 0, false);
             NotifyConnected();
         }
     }

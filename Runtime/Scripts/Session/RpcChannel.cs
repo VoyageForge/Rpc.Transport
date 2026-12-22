@@ -9,18 +9,18 @@ namespace VoyageForge.Rpc.Transport
     internal sealed class RpcChannel
     {
         internal ConnectionBase Connection { get; }
-        private readonly SessionLifetime lifetime;
+        private readonly Session session;
         private readonly InboundCalls inbound;
         private readonly OutboundCalls outbound;
         private readonly SessionHeartbeat heartbeat;
         private const int CloseTimeoutMs = 2000;
         private volatile TaskCompletionSource<bool> acknowledged;
 
-        internal RpcChannel(ConnectionBase connection, SessionLifetime lifetime, RpcDispatcher dispatcher)
+        internal RpcChannel(ConnectionBase connection, Session session)
         {
             Connection = connection;
-            this.lifetime = lifetime;
-            inbound = new InboundCalls(dispatcher, connection);
+            this.session = session;
+            inbound = new InboundCalls(session.Dispatcher, connection);
             outbound = new OutboundCalls(connection);
             heartbeat = new SessionHeartbeat(connection);
         }
@@ -36,7 +36,7 @@ namespace VoyageForge.Rpc.Transport
         {
             acknowledged?.TrySetResult(false);
             outbound.FailAllPending(reason);
-            lifetime.Lost(Connection, reason);
+            session.Lost(Connection, reason);
         }
 
         internal Task<TResult> SendAsync<TResult>(ulong methodId, long callId, byte[] body, CancellationToken ct) =>
@@ -84,7 +84,7 @@ namespace VoyageForge.Rpc.Transport
                 case CmdOp.SessionClosed:
                     if (!payload.IsEmpty) throw new InvalidDataException("关闭帧正文必须为空。");
                     if (op == CmdOp.SessionClosed) acknowledged?.TrySetResult(true);
-                    else await lifetime.ReceiveCloseAsync(this).ConfigureAwait(false);
+                    else await session.ReceiveCloseAsync(this).ConfigureAwait(false);
                     break;
                 case CmdOp.Ping:
                     await SessionHeartbeat.SendHeartbeatAsync(Connection, CmdOp.Pong).ConfigureAwait(false);

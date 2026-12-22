@@ -14,7 +14,14 @@
 
 生成器中的 `EmitSession` 根据绑定特性生成公开构造函数，`EmitController` 生成 `RegisterRpc` 和各方法的 `Dispatch…Async`。排查入站调用时，先检查 Session 是否绑定目标 Controller，再检查注册的 MethodId 和分发委托。[生成器实现](Rpc.Transport.CodeGen/RpcPartialEmitter.cs)
 
-## 核心模型
+## 单接口快捷入口
+
+- `I名称Api` 生成 `名称Client`，该类直接继承 Session 并实现契约。方法和显式 Session 的代理共用同一段生成逻辑。仅包含无参方法的接口也可以生成入口。
+- `名称Controller` 只实现一个 RPC 契约且有 public 或 internal 无参构造时，生成 `名称Server`。双方按契约上的协议名握手，Controller 类名只影响服务端入口的命名。
+- 同一命名空间已存在同名类型时，保留手写类型。契约方法名与 Session 成员、客户端类型名或 `ConnectAsync` 冲突时，使用显式 Session 和 `Remote<T>()` 调用。
+- [快捷入口生成逻辑](Rpc.Transport.CodeGen/RpcPartialEmitter.EntryPoints.cs) 按声明生成代码。MemoryPack 的目标框架选项来自业务程序集的编译符号，Unity 和 .NET 共享分析器。
+
+## 自定义 Session
 
 用户只编写两类代码：
 

@@ -1,8 +1,57 @@
 # VoyageForge RPC Transport
 
-Unity 2022.3 的双向 TCP RPC 包。每条活跃连接在两端各绑定一个 Session，两端都能发起请求。
+在 Unity 2022.3 或 .NET 10 中通过 TCP 调用远端方法。先在同一个进程里跑一次 Echo。
 
-## 0.7.0 客户端连接与关闭
+```csharp
+using var server = EchoServer.Start(9000);
+using var client = await EchoClient.ConnectAsync(9000);
+var result = await client.EchoAsync("Hello World");
+```
+
+## 运行示例
+
+- **Unity** 在已配置 [MemoryPack](#memorypack-依赖) 的项目中，依次导入 Executor 和 Transport。在 Package Manager 的 Transport 样例中导入「三行跑通 Echo」，打开任意场景点击 Play。Console 会输出 `RPC Echo → Hello World`。示例只在编辑器播放时自动执行一次，结束后释放端口。移除导入的 Echo 样例即可关闭自动执行。
+- **.NET 10** 将 `Rpc.Executor` 和 `Rpc.Transport` 两个仓库放在同级目录。在 `Rpc.Transport` 下运行 `dotnet run --project DotNet~/Echo`，终端会输出 `Hello World`。如需换端口，可在命令末尾加 `-- 9001`。
+
+两个环境共用 [Echo.cs](Samples~/Echo/Echo.cs)。默认仅监听本机 `127.0.0.1`。握手成功后 `ConnectAsync` 才返回，下一行可以直接发出请求。服务端可传 `0` 让系统选端口，客户端改用 `server.LocalEndpoint.Port` 连接。
+
+## 换成自己的业务
+
+在业务程序集里声明接口和实现。需要引用 `VoyageForge.Rpc.Transport` 和 `VoyageForge.Rpc.Executor`。Unity 中还需要加载 `VoyageForge.Rpc.Transport.Unity`，用于主线程调度和退出播放时清理。
+
+```csharp
+using System.Threading.Tasks;
+using VoyageForge.Rpc.Transport;
+
+[RpcInterface]
+public partial interface IEchoApi
+{
+    Task<string> EchoAsync(string message);
+}
+
+public sealed partial class EchoController : RpcControllerBase, IEchoApi
+{
+    public Task<string> EchoAsync(string message) => Task.FromResult(message);
+}
+```
+
+生成器根据 `IEchoApi` 生成 `EchoClient`，根据 `EchoController` 生成 `EchoServer`。客户端本身是一个 Session。握手路由名取自契约，默认是 `Echo`。服务端只注册此 Controller。要在 Unity 主线程访问场景对象，可继承 `MainThreadRpcControllerBase`。
+
+单接口和无参构造的 Controller 可使用以上约定。多接口、自定义工厂或双向调用见[双向 Session 示例](Samples~/BidirectionalSession/README.md)。[生成规则](CodeGen~/README.md) · [会话架构](Documentation/SessionArchitecture.md)
+
+## 在自己的项目引用 Git 仓库
+
+Unity 可从 Package Manager 的 Git URL 入口依次安装 `https://github.com/VoyageForge/Rpc.Executor.git` 和 `https://github.com/VoyageForge/Rpc.Transport.git`，用 `#` 指定包含上述功能的提交。两个包也可从本地 `package.json` 安装。
+
+.NET 10 项目可用 Git 子模块或普通检出，将两个仓库分别放入项目的 `deps/Rpc.Executor` 和 `deps/Rpc.Transport`。在应用的 SDK 风格 `.csproj` 的 `<Project>` 内加入这一行，再把自己的接口和 Controller 放入项目即可。
+
+```xml
+<Import Project="deps/Rpc.Transport/DotNet~/VoyageForge.Rpc.Transport.targets" />
+```
+
+导入文件会引用两个运行时工程、MemoryPack 和随包提供的生成器，并排除仓库里的 Unity 脚本。首次还原需要能获取 MemoryPack 1.22.0。只需要本地执行器的项目可以直接引用 `Rpc.Executor/DotNet~/VoyageForge.Rpc.Executor.csproj`。
+
+## 自定义 Session 的连接与关闭
 
 TCP 通讯使用 v6 帧协议，部署时请同时更新两端。业务可以直接创建本地 Session，服务端仍按握手中的 Kind 选择工厂。客户端在 Unity 主线程发起首次连接。
 
@@ -78,11 +127,11 @@ RPC 生成器及构建脚本随 Transport 包发布。[生成代码与构建入�
 
 ## MemoryPack 依赖
 
-通过 NuGetForUnity 安装 MemoryPack 1.21.4，项目中应有 `MemoryPack.Core.dll`。开启 `overrideReferences` 的 asmdef 需要在 `precompiledReferences` 中列出该 DLL，Transport 的 EditMode 测试程序集使用这种配置。使用默认预编译引用的程序集可直接访问它。
+Unity 需要 `MemoryPack.Core.dll` 和标有 `RoslynAnalyzer` 的 `MemoryPack.Generator.dll`。请使用与项目中 Roslyn 兼容的分析器，避免重复导入。开启 `overrideReferences` 的 asmdef 需要在 `precompiledReferences` 中列出该 DLL，Transport 的 EditMode 测试程序集使用这种配置。使用默认预编译引用的程序集可直接访问它。
 
 ## Unity 场景中的 TCP 生命周期
 
-在场景根对象上挂载管理器。每次创建服务端时调用一次 `ConfigureSessions`。工厂表属于当前服务端，Kind 区分大小写。重复注册会抛出异常，首次接入时请求未知 Kind 会被拒绝。
+需要自行管理场景服务端时，在场景根对象上挂载管理器。每次创建服务端时调用一次 `ConfigureSessions`。工厂表属于当前服务端，Kind 区分大小写。重复注册会抛出异常，首次接入时请求未知 Kind 会被拒绝。
 
 ```csharp
 public sealed class GameServerHost : TcpRpcServerHost
@@ -160,14 +209,14 @@ await connection.SendAsync(packetToSend);
 - 默认保留 30 秒，可通过 `retentionMilliseconds` 配置。失效凭据返回 `RESUME_REJECTED`；挂起超时返回 `RESUME_EXPIRED`。永久结束由 `Closed` 和 `Disconnected` 报告。端点交付关闭事件时移除记录。释放端点会立即清理握手中的套接字、挂起会话、定时器和重试。
 - `Session.Suspend()` 可用于演练临时断线。`Dispose()` 永久释放本端；在线对端收到 SessionClose 后永久释放，未收到通知时按恢复窗口回收。示例面板可依次点击「登录」「模拟断线」「查询用户」验证状态保留。
 
-自动恢复的触发、退避、凭据拒绝和停止清理集中在 [ClientReconnect](Runtime/Scripts/Tcp/ClientReconnect.cs)。开启自动重连时，首次挂起立即尝试；手动恢复会取消旧的延迟任务。
+自动恢复的触发、退避、凭据拒绝和停止清理集中在 [RpcClient 的重连逻辑](Runtime/Scripts/Session/RpcClient.Reconnect.cs)。开启自动重连时，首次挂起立即尝试；手动恢复会取消旧的延迟任务。
 
 ### 从哪里读代码
 
 - **客户端**：`Start(ip, port, key)` 在 TCP 连上后发送 SessionOpen。空 key 申请新会话；传入此前的 `session.ReconnectKey` 可接回服务端会话。自动重连沿用原客户端对象；换一个客户端端点时会创建新的本地对象。[客户端代码](Runtime/Scripts/Session/RpcClient.cs)
 - **收帧**：TCP 读循环始终交付完整包。握手阶段由 SessionHandshake 接收 SessionOpen、应答和心跳；确认并激活后，同一连接的接收回调切换到业务分发。[握手](Runtime/Scripts/Session/SessionHandshake.cs) · [业务分发](Runtime/Scripts/Session/RpcChannel.cs)
 - **服务端**：SessionOpen 分支选中 `HandleSessionOpen`，在宿主线程创建或恢复会话并回复 SessionReady。客户端收到确认后才交付可用的 Session。[服务端代码](Runtime/Scripts/Session/RpcServer.cs)
-- **socket 释放**：端点在 `WaitForSocket` 中跟踪连接或握手中的 socket，超时、失败或端点退出时负责关闭。绑定后由 TcpConnection 串行读写，关闭时由 RpcChannel 清理本连接的请求并通知 SessionLifetime。服务端握手确认期间，端点还保留未交付的新 Session，确认失败时一并释放。[端点事件与释放](Runtime/Scripts/Session/RpcPeer.cs)
+- **socket 释放**：端点在 `WaitForSocket` 中跟踪连接或握手中的 socket，超时、失败或端点退出时负责关闭。绑定后由 TcpConnection 串行读写，关闭时由 RpcChannel 清理本连接的请求并通知 Session。服务端握手确认期间，端点还保留未交付的新 Session，确认失败时一并释放。[端点事件与释放](Runtime/Scripts/Session/RpcEventQueue.cs)
 - **请求编号**：`Session.InvokeAsync` 通过 RpcDispatcher 给出站请求分配 CallId。发出请求的 RpcChannel 负责等待它的响应。断线恢复后 Session 继续编号，旧连接的等待项随断线结束。[Session](Runtime/Scripts/Session/Session.cs) · [请求发送](Runtime/Scripts/Session/OutboundCalls.cs)
 
 恢复凭据允许持有者接回原会话。现有 TCP 传输是明文，请在可信网络或加密隧道中使用；凭据仅存于内存，服务端重启后失效。

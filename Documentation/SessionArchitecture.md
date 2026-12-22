@@ -1,16 +1,40 @@
 # 双向 RPC 的职责边界与会话生命周期
 
-## 业务只需要持有 Session
+## 从第一次调用开始
+
+[Echo 示例](../Samples~/Echo/Echo.cs) 中，`EchoServer.Start(port)` 创建并注册本机 TCP 服务，`EchoClient.ConnectAsync(port)` 返回已经握手的会话。生成的 `EchoClient` 直接继承 `Session`，调用 `EchoAsync` 与通过 `Remote<IEchoApi>()` 调用走同一条路径。
+
+```mermaid
+sequenceDiagram
+    participant Demo as EchoDemo
+    participant Client as EchoClient
+    participant Server as TcpServer
+    participant Session as 服务端 Session
+    participant Controller as EchoController
+    Demo->>Server: EchoServer.Start(9000)
+    Demo->>Client: ConnectAsync(9000)
+    Client->>Server: SessionOpen(Echo)
+    Server->>Session: 创建并绑定路由
+    Server-->>Client: SessionReady
+    Client-->>Demo: 返回已连接的客户端
+    Demo->>Client: EchoAsync(message)
+    Client->>Session: TCP 请求
+    Session->>Controller: EchoAsync(message)
+    Controller-->>Session: 返回 message
+    Session-->>Client: TCP 响应
+    Client-->>Demo: 返回结果
+```
+
+## 自定义会话
 
 调用本地 Controller 用 `Local<T>()`，调用对端用 `Remote<T>()`。判断能否发送请求用 `IsConnected`，排查连接过程用 `State`。通常只需要处理 `Connected`、`Suspended`、`Resumed` 和 `Terminated`。框架内部的通道和分发器由会话自动创建。
 
 ```mermaid
 flowchart TB
-    App[业务代码] --> S["Session · 黑板与远端代理"]
-    Peer["RpcClient / RpcServer"] -->|接入或恢复| L
-    S -->|生命周期操作| L["SessionLifetime · 状态与恢复期限"]
+    App[业务代码] --> S["Session · 状态、黑板与远端代理"]
+    Peer["RpcClient / RpcServer"] -->|接入或恢复| S
     S -->|Local / InvokeAsync| D["RpcDispatcher · 路由与 CallId"]
-    L -->|绑定或替换| C["RpcChannel · 在途调用与心跳"]
+    S -->|绑定或替换| C["RpcChannel · 在途调用与心跳"]
     D -->|出站| C
     C -->|入站| D
     D -->|Local| E["LocalExecutor · Controller 工厂"]
@@ -49,7 +73,8 @@ stateDiagram-v2
 | 对象 | 持有的状态 | 何时创建、何时结束 |
 |---|---|---|
 | [Session](../Runtime/Scripts/Session/Session.cs) | 业务黑板、代理、生命周期回调 | 业务预建或端点工厂创建。同一实例可跨连接存活。 |
-| [SessionLifetime](../Runtime/Scripts/Session/SessionLifetime.cs) | 当前状态、通道、恢复期限、关闭任务 | 跟随 Session。统一校验接入、断开、挂起、恢复和关闭。 |
+| [Session 的状态迁移](../Runtime/Scripts/Session/Session.State.cs) | 当前状态、通道、恢复期限、关闭任务 | 由 Session 自身维护，事件和业务回调在 [Session.Lifecycle.cs](../Runtime/Scripts/Session/Session.Lifecycle.cs)。 |
+| [RpcEventQueue](../Runtime/Scripts/Session/RpcEventQueue.cs) | 握手中的连接、待交付的回调 | 客户端、服务端各自持有。端口快捷入口使用 Unity 主线程或 .NET 串行调度。独立端点仍支持手动 Poll。 |
 | [RpcDispatcher](../Runtime/Scripts/Session/RpcDispatcher.cs) | 方法注册表、Controller 工厂入口、CallId 计数器和主线程派发入口 | 跟随 Session。每次出站时读取当前可用通道。 |
 | [RpcChannel](../Runtime/Scripts/Session/RpcChannel.cs) | OutboundCalls、InboundCalls、心跳和关闭确认 | 每次绑定创建，断开后清理本通道的等待项。 |
 | [ConnectionBase](../Runtime/Scripts/Abstractions/ConnectionBase.cs) | 完整包接收回调、连接生命周期和关闭通知 | TCP 实现负责 socket、分帧和串行写入。握手与业务共用一次读循环。 |
@@ -92,9 +117,9 @@ TCP 接通时只建立物理连接并开始握手。服务端收到并解析 `Se
 
 ### 断线后的资源归属
 
-客户端的 [ClientReconnect](../Runtime/Scripts/Tcp/ClientReconnect.cs) 保存本次逻辑会话的地址和凭据，统一处理挂起、退避和取消。它请求 RpcClient 发起 TCP 握手；服务端是否接受凭据，由服务端已有的会话记录决定。
+[RpcClient](../Runtime/Scripts/Session/RpcClient.Reconnect.cs) 保存地址和凭据，处理挂起、重试退避、恢复握手和取消。服务端用已有的会话记录校验凭据。
 
-- **临时断线。** ConnectionBase 取消连接生命周期令牌，通知 RpcChannel 清理出站等待项。通道调用 `SessionLifetime.Lost`，只有当前连接的断开才能改变会话状态。随后才交付连接对外的 `Disconnected` 事件。端点在宿主线程交付会话事件。
+- **临时断线。** ConnectionBase 取消连接生命周期令牌，通知 RpcChannel 清理出站等待项。通道调用 `Session.Lost`，只有当前连接的断开才能改变会话状态。随后才交付连接对外的 `Disconnected` 事件。端点在宿主线程交付会话事件。
 - **恢复成功。** 新的出站调用使用 Session 当前的 Connection，CallId 继续递增。旧请求的响应始终交给当初收包的 Connection；旧连接迟到的断开回调或心跳超时只清理旧连接。
 - **主动退出。** Unity 管理器停止接收新的主线程任务并释放托管端点。端点终止监听、拨号及恢复尝试，关闭握手中的连接和已拥有的 Session。重复进入关闭路径应当安全，关闭动作应能唤醒正在等待网络 I/O 的任务。
 

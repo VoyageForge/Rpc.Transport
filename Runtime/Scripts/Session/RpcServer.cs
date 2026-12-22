@@ -7,8 +7,43 @@ using System.Security.Cryptography;
 namespace VoyageForge.Rpc.Transport
 {
     /// <summary>按类型创建会话，管理恢复凭据及服务端持有的逻辑会话。</summary>
-    public abstract class RpcServer : RpcPeer<Session>
+    public abstract class RpcServer : IDisposable
     {
+        internal RpcEventQueue Events { get; } = new RpcEventQueue();
+        private readonly int retentionMs;
+        public const int DefaultHandshakeTimeoutMilliseconds = RpcEventQueue.DefaultHandshakeTimeoutMilliseconds;
+        public int HandshakeTimeoutMilliseconds
+        {
+            get => Events.HandshakeTimeoutMilliseconds;
+            set => Events.HandshakeTimeoutMilliseconds = value;
+        }
+
+        public event Action<Session> Connected;
+        public event Action<Session, string> Disconnected;
+        public event Action<Session> Suspended;
+        public event Action<Session> Resumed;
+        public event Action<Exception> Error;
+        protected void ReportError(Exception error) => Error?.Invoke(error);
+
+        public void Poll() => Events.Poll();
+        public void Stop() => Events.Stop(this, StopCore, false);
+        public void Dispose()
+        {
+            Events.Stop(this, StopCore, true);
+            Suspended = Resumed = Connected = null;
+            Disconnected = null;
+            Error = null;
+        }
+
+        public void OnResult<TResult>(Task<TResult> call, Action<TResult> completed, Action<Exception> failed = null)
+        {
+            if (completed == null) throw new ArgumentNullException(nameof(completed));
+            Events.Watch(call, () => completed(call.GetAwaiter().GetResult()), failed ?? ReportError);
+        }
+
+        public void OnResult(Task call, Action completed, Action<Exception> failed = null) =>
+            Events.Watch(call, completed, failed ?? ReportError);
+
         /// <summary>会话类型 → 创建工厂；首次接入时调用，恢复时不再调用。</summary>
         private readonly Dictionary<string, (Func<Session> Create, byte[] Hello)> factories = new(StringComparer.Ordinal);
 
@@ -21,18 +56,30 @@ namespace VoyageForge.Rpc.Transport
         // 握手确认写完前由服务端持有候选会话，退出时也能找到并释放它。
         private readonly HashSet<Session> unpublishedSessions = new();
 
-        /// <summary>已发布的会话，包含恢复窗口内挂起的会话。由宿主线程访问。</summary>
-        public IReadOnlyList<Session> Sessions { get; }
+        private readonly List<Session> sessions = new List<Session>();
+        private readonly IReadOnlyList<Session> sessionView;
 
-        protected RpcServer(int retentionMilliseconds) : base(retentionMilliseconds)
+        /// <summary>已发布的会话，包含挂起会话。后台自动调度时返回快照，宿主线程使用只读视图。</summary>
+        public IReadOnlyList<Session> Sessions
         {
-            Sessions = sessions.AsReadOnly();
+            get
+            {
+                if (!Events.IsBackground) return sessionView;
+                lock (Events.Gate) return sessions.ToArray();
+            }
+        }
+
+        protected RpcServer(int retentionMilliseconds)
+        {
+            if (retentionMilliseconds <= 0) throw new ArgumentOutOfRangeException(nameof(retentionMilliseconds));
+            retentionMs = retentionMilliseconds;
+            sessionView = sessions.AsReadOnly();
         }
 
         /// <summary>登记双方约定的会话类型，工厂仅在首次接入时调用。</summary>
         public void RegisterSession(string kind, Func<Session> create)
         {
-            EnsureActive();
+            Events.EnsureActive();
             SessionOpenRequest.ValidateKind(kind);
             factories.Add(kind, (create ?? throw new ArgumentNullException(nameof(create)), null));
         }
@@ -44,7 +91,7 @@ namespace VoyageForge.Rpc.Transport
         public void RegisterSession<T, THello>(string kind, THello hello, Func<T> create = null)
             where T : Session, new() where THello : Hello
         {
-            EnsureActive();
+            Events.EnsureActive();
             SessionOpenRequest.ValidateKind(kind);
             if (hello == null) throw new ArgumentNullException(nameof(hello));
             var bytes = MemoryPack.MemoryPackSerializer.Serialize(hello);
@@ -83,41 +130,44 @@ namespace VoyageForge.Rpc.Transport
         }
 
         /// <summary>停止监听，并释放未交付的候选会话与全部恢复记录。</summary>
-        protected override void StopCore()
+        private void StopCore()
         {
             StopListening();
             foreach (var session in unpublishedSessions) session.Dispose();
             unpublishedSessions.Clear();
             tickets.Clear();
             saved.Clear();
+            var closing = sessions.ToArray();
+            sessions.Clear();
+            foreach (var session in closing) session.Dispose();
+            foreach (var session in closing) session.NotifyClosed();
         }
 
-        protected override void Forget(Session session)
+        private void Forget(Session session)
         {
             if (!saved.TryGetValue(session, out var state)) return;
             saved.Remove(session);
+            sessions.Remove(session);
             tickets.Remove(Convert.ToBase64String(state.Ticket));
             state.Attempt?.Dispose();
-        }
-
-        protected override void HandleSuspension(Session session)
-        {
-            if (session.IsSuspended) Announce(saved[session]);
+            session.NotifyClosed();
+            Disconnected?.Invoke(session, session.Closed.Result);
         }
 
         private void Announce(SavedSession state)
         {
             if (state.Announced) return;
             state.Announced = true;
-            NotifySuspended(state.Session);
+            state.Session.NotifySuspended();
+            Suspended?.Invoke(state.Session);
         }
 
         /// <summary>服务端接收 SessionOpen，在创建会话和查找旧会话之间选择一条路径。</summary>
         protected void AcceptConnection(ConnectionBase socket)
         {
-            EnsureActive();
+            Events.EnsureActive();
             if (socket == null) throw new ArgumentNullException(nameof(socket));
-            if (pendingSockets.Count >= 64)
+            if (Events.PendingCount >= 64)
             {
                 socket.Dispose();
                 return;
@@ -125,7 +175,7 @@ namespace VoyageForge.Rpc.Transport
 
             var activated = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             var request = SessionHandshake.ReceiveHandshakeAsync(socket, activated.Task, expectOpen: true);
-            WaitForSocket(socket, request, () => HandleSessionOpen(socket, request.Result, activated), null);
+            Events.WaitForSocket(socket, request, () => HandleSessionOpen(socket, request.Result, activated), null);
         }
 
         /// <summary>服务端按 SessionOpen 正文选择握手路径：按类型创建会话，携带凭据则查找旧会话并检查能否接回。</summary>
@@ -175,7 +225,7 @@ namespace VoyageForge.Rpc.Transport
             }
 
             // Suspended 回调允许主动结束会话或释放端点。
-            if (disposed || !state.Session.Lifetime.TryBeginResume())
+            if (Events.Disposed || !state.Session.TryBeginResume())
             {
                 state.Attempt = null;
                 socket.Dispose();
@@ -192,13 +242,13 @@ namespace VoyageForge.Rpc.Transport
             state.Attempt = socket;
             try
             {
-                long run = Generation;
+                long run = Events.Generation;
                 if (!resume)
                 {
                     if (factories.TryGetValue(state.Kind, out var registration)) state.Session = registration.Create();
                 }
 
-                if (run != Generation)
+                if (run != Events.Generation)
                 {
                     state.Session?.Dispose();
                     socket.Dispose();
@@ -212,15 +262,15 @@ namespace VoyageForge.Rpc.Transport
                 }
 
                 state.Session.ReceiveHello(helloPayload, resume);
-                if (run != Generation || state.Session.Closed.IsCompleted)
+                if (run != Events.Generation || state.Session.Closed.IsCompleted)
                 {
                     state.Session.Dispose();
                     socket.Dispose();
                     return;
                 }
                 ConfigureConnection(socket, state.Session.MaxFrameBytes);
-                state.Session.Dispatcher.DispatchOnMainThread = DispatchOnMainThread;
-                state.Session.Lifetime.ValidateAttach(resume);
+                state.Session.Dispatcher.DispatchOnMainThread = Events.DispatchOnMainThread;
+                state.Session.ValidateAttach(resume);
             }
             catch (Exception error)
             {
@@ -240,11 +290,11 @@ namespace VoyageForge.Rpc.Transport
                 hello.CopyTo(body, state.Ticket.Length);
             }
             var reply = socket.SendAsync(CmdOp.SessionReady, body);
-            WaitForSocket(socket, reply, () =>
+            Events.WaitForSocket(socket, reply, () =>
             {
                 try
                 {
-                    state.Session.Lifetime.Attach(socket, retentionMs, resume);
+                    state.Session.Attach(socket, retentionMs, resume);
                 }
                 catch (Exception error)
                 {
@@ -258,13 +308,19 @@ namespace VoyageForge.Rpc.Transport
                 unpublishedSessions.Remove(state.Session);
                 state.Attempt = null;
                 state.Announced = false;
-                if (resume) NotifyResumed(state.Session);
+                if (resume)
+                {
+                    state.Session.NotifyResumed();
+                    Resumed?.Invoke(state.Session);
+                }
                 else
                 {
-                    TrackSession(state.Session);
+                    sessions.Add(state.Session);
                     saved.Add(state.Session, state);
                     tickets.Add(Convert.ToBase64String(state.Ticket), state);
-                    NotifyConnected(state.Session);
+                    Events.Track(state.Session, () => Announce(state), () => Forget(state.Session));
+                    state.Session.NotifyConnected();
+                    if (!state.Session.Closed.IsCompleted) Connected?.Invoke(state.Session);
                 }
             }, _ => AbortServerHandshake(state, resume));
         }
@@ -275,7 +331,7 @@ namespace VoyageForge.Rpc.Transport
             state.Attempt = null;
             if (resume)
             {
-                state.Session.Lifetime.CancelResume();
+                state.Session.CancelResume();
                 return;
             }
 
@@ -286,7 +342,7 @@ namespace VoyageForge.Rpc.Transport
 
         /// <summary>向客户端写回拒绝原因，写完即关闭这条握手连接；写失败或超时也会释放套接字。</summary>
         private void Reject(ConnectionBase socket, CmdOp reason) =>
-            WaitForSocket(socket, socket.SendAsync(reason, null), socket.Dispose, null);
+            Events.WaitForSocket(socket, socket.SendAsync(reason, null), socket.Dispose, null);
 
         /// <summary>服务端为新会话生成 32 字节随机凭据，客户端重连时原样提交。</summary>
         private static byte[] NewTicket()

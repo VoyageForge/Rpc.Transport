@@ -8,6 +8,29 @@ namespace VoyageForge.Rpc.Transport.Tcp
     /// <summary>让业务已创建的客户端 Session 通过标准 TCP 握手接入，端点随 Session 一起释放。</summary>
     public static class TcpSessionExtensions
     {
+        /// <summary>创建新的本机会话。生成的客户端直接返回这个实例，握手失败时回收它。</summary>
+        public static async Task<TSession> ConnectAsync<TSession>(int port, CancellationToken ct = default)
+            where TSession : Session, new()
+        {
+            var session = new TSession();
+            try
+            {
+                await session.ConnectAsync(port, ct).ConfigureAwait(false);
+                return session;
+            }
+            catch
+            {
+                session.Dispose();
+                throw;
+            }
+        }
+
+        public static Task ConnectAsync(this Session session, int port, CancellationToken ct = default)
+        {
+            if (port <= 0 || port > 65535) throw new ArgumentOutOfRangeException(nameof(port));
+            return session.ConnectAsync(new IPEndPoint(IPAddress.Loopback, port), ct);
+        }
+
         public static Task ConnectAsync(this Session session, IPEndPoint address, CancellationToken ct = default)
             => ConnectCore(session, ct, (client, ok, fail) => client.Start(address, ok, fail));
 
@@ -27,31 +50,25 @@ namespace VoyageForge.Rpc.Transport.Tcp
                 throw new InvalidOperationException("只有尚未连接的新会话可以拨号。");
 
             var client = new TcpRpcClient<Session>(session.SessionKind, () => session) { CallerOwnsCandidate = true };
-            if (!session.Lifetime.TryBeginConnect(client))
+            if (!session.TryBeginConnect(client))
             {
                 client.Dispose();
                 throw new InvalidOperationException("当前会话已有拨号端点。");
             }
-            // Unity 使用宿主主线程。无宿主时，用串行调度器交付端点事件，无需调用方轮询。
-            if (client.PostToHost == null)
-            {
-                var scheduler = new ConcurrentExclusiveSchedulerPair().ExclusiveScheduler;
-                client.PostToHost = action => Task.Factory.StartNew(action, CancellationToken.None,
-                    TaskCreationOptions.None, scheduler);
-            }
+            client.Events.UseAutomaticDispatch();
             var done = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
 
             void Release()
             {
-                session.Lifetime.Changed -= SessionChanged;
-                client.Released -= OnReleased;
+                session.Changed -= SessionChanged;
+                client.Events.Released -= OnReleased;
                 client.Dispose();
-                session.Lifetime.CancelConnect(client);
+                session.CancelConnect(client);
             }
             void OnReleased(IDisposable _)
             {
-                session.Lifetime.Changed -= SessionChanged;
-                session.Lifetime.CancelConnect(client);
+                session.Changed -= SessionChanged;
+                session.CancelConnect(client);
                 done.TrySetCanceled();
             }
             void SessionChanged()
@@ -59,15 +76,15 @@ namespace VoyageForge.Rpc.Transport.Tcp
                 if (session.Closed.IsCompleted)
                 {
                     done.TrySetException(new ObjectDisposedException(nameof(Session)));
-                    client.PostToHost(Release);
+                    client.Events.PostToHost(Release);
                 }
             }
-            client.Released += OnReleased;
-            session.Lifetime.Changed += SessionChanged;
+            client.Events.Released += OnReleased;
+            session.Changed += SessionChanged;
             // 首次连接成功后，调用方的取消令牌不再拥有会话。
             void Cancel()
             {
-                client.PostToHost(() =>
+                client.Events.PostToHost(() =>
                 {
                     if (done.Task.IsCompleted) return;
                     Release();
@@ -76,7 +93,7 @@ namespace VoyageForge.Rpc.Transport.Tcp
             }
             using var cancellation = ct.Register(Cancel);
 
-            client.PostToHost(() =>
+            client.Events.PostToHost(() =>
             {
                 if (done.Task.IsCompleted || session.Closed.IsCompleted || ct.IsCancellationRequested)
                 {
