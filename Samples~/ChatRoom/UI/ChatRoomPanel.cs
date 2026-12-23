@@ -22,10 +22,12 @@ namespace VoyageForge.Rpc.Transport.Samples.ChatRoom
         private void OnEnable()
         {
             root = GetComponent<UIDocument>().rootVisualElement;
+            
             server = TcpRpcServerHost.Instance.CreateServer();
             var directory = new RoomDirectory(server.Sessions);
             server.RegisterSession(ChatClientSession.Kind, () => new ChatServerSession { Directory = directory });
             endpoint = server.Start(new IPEndPoint(IPAddress.Loopback, 0));
+           
             root.Q<Label>("endpoint").text = endpoint.ToString();
             addClient = root.Q<Button>("add-client");
             addClient.clicked += AddClient;

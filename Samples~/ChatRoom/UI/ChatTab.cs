@@ -52,7 +52,11 @@ namespace VoyageForge.Rpc.Transport.Samples.ChatRoom
 
         private void OnSessionClosed(string reason)
         {
-            if (!disposed) { Status("连接已关闭 · " + reason); SetControls(); }
+            if (!disposed)
+            {
+                Status("连接已关闭 · " + reason);
+                SetControls();
+            }
         }
 
         internal void SetSelected(bool selected)
@@ -68,9 +72,19 @@ namespace VoyageForge.Rpc.Transport.Samples.ChatRoom
             if (busy || disposed) return;
             busy = true;
             SetControls();
-            try { await action(); }
-            catch (Exception e) { if (!disposed) Status(e.Message); }
-            finally { busy = false; if (!disposed) SetControls(); }
+            try
+            {
+                await action();
+            }
+            catch (Exception e)
+            {
+                if (!disposed) Status(e.Message);
+            }
+            finally
+            {
+                busy = false;
+                if (!disposed) SetControls();
+            }
         }
 
         private void SetControls()
@@ -124,7 +138,8 @@ namespace VoyageForge.Rpc.Transport.Samples.ChatRoom
             View.Q<Label>("current-room").text = room.Name;
             messages.Clear();
             foreach (var line in history)
-                if (line.Room == joined) Append(line.Sender, line.Text);
+                if (line.Room == joined)
+                    Append(line.Sender, line.Text);
             Status("已加入 · " + room.Name);
             await LoadPage(page);
         }
@@ -132,7 +147,11 @@ namespace VoyageForge.Rpc.Transport.Samples.ChatRoom
         private async Task Send()
         {
             await Api.SendAsync(draft.value);
-            if (!disposed) { draft.value = ""; Status("已发送"); }
+            if (!disposed)
+            {
+                draft.value = "";
+                Status("已发送");
+            }
         }
 
         private void Receive(int room, string sender, string text)
@@ -154,8 +173,14 @@ namespace VoyageForge.Rpc.Transport.Samples.ChatRoom
         internal async void Close()
         {
             Detach();
-            try { await session.CloseAsync(); }
-            finally { session.Dispose(); }
+            try
+            {
+                await session.CloseAsync();
+            }
+            finally
+            {
+                session.Dispose();
+            }
         }
 
         public void Dispose()
