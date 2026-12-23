@@ -31,7 +31,7 @@ Transport 0.7.0 使用 v6，接收端在读取帧头时拒绝旧版本。部署�
 
 ### 建立会话时注册什么
 
-客户端发送 `SessionOpen` 后，服务端按 `SessionKind` 选择会话类型。示例管理器预先登记 `"game"` 工厂。服务端首次接入时查表并执行 `new ServerSession()`。如果是有效的恢复请求，服务端从凭据表取回原 Session，沿用它的执行器和方法路由。[示例管理器](../Samples~/BidirectionalSession/DemoNetworkManager.cs) · [服务端握手](../Runtime/Scripts/Session/RpcServer.cs)
+客户端发送 `SessionOpen` 后，服务端按 `SessionKind` 选择会话类型。SampleServer.Start 预先登记 `"game"` 工厂。服务端首次接入时查表并执行 `new ServerSession()`。如果是有效的恢复请求，服务端从凭据表取回原 Session，沿用它的执行器和方法路由。[示例服务端](../Samples~/BidirectionalSession/Server/SampleServer.cs) · [服务端握手](../Runtime/Scripts/Session/RpcServer.cs)
 
 `ServerSession` 的 `[RpcControllerBinding(typeof(AccountController))]` 告诉源生成器要接收哪些 Controller 的调用。生成器把装配逻辑写进 Session 和 Controller 的部分类。下面是生成的构造函数装配登录方法的等价节选，省略了其他方法及描述信息：
 

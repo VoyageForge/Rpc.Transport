@@ -6,6 +6,7 @@ namespace VoyageForge.Rpc.Transport.Samples.BidirectionalSession.Shared
     [MemoryPackable]
     public sealed partial class ClientHello : Hello
     {
+        public const string Kind = "game";
         public string DeviceId { get; set; }
     }
 

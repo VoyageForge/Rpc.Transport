@@ -112,26 +112,22 @@ namespace VoyageForge.Rpc.Transport.Tests.Samples
         public void 登录失败双方黑板保持为空且同一连接可重新登录()
         {
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-            var listener = SampleServer.Listen();
-            try
-            {
-                using var client = SampleClient.ConnectAsync((IPEndPoint)listener.LocalEndpoint).GetAwaiter().GetResult();
-                using var server = SampleServer.AcceptAsync(listener).GetAwaiter().GetResult();
-                var api = client.Remote<IAccountApi>();
-                var error = Assert.Throws<RpcSessionException>(() =>
-                    api.LoginAsync("demo", "invalid", timeout.Token).GetAwaiter().GetResult());
-                StringAssert.Contains("账号或密码错误", error.Message);
-                Assert.IsTrue(server.Blackboard.IsEmpty);
-                Assert.IsTrue(client.Blackboard.IsEmpty);
+            using var server = SampleServer.Start(0);
+            using var client = SampleClient.ConnectAsync(server.LocalEndpoint.Port, "device-a", timeout.Token)
+                .GetAwaiter().GetResult();
+            Assert.AreEqual("示例服务端", client.Name);
+            Assert.IsTrue(client.AutoReconnect);
+            var error = Assert.Throws<RpcSessionException>(() =>
+                client.Account.LoginAsync("demo", "invalid", timeout.Token).GetAwaiter().GetResult());
+            StringAssert.Contains("账号或密码错误", error.Message);
+            var remote = (ServerSession)server.Sessions[0];
+            Assert.AreEqual("device-a", remote.DeviceId);
+            Assert.IsTrue(remote.Blackboard.IsEmpty);
+            Assert.IsTrue(client.Blackboard.IsEmpty);
 
-                api.LoginAsync("demo", "sample", timeout.Token).GetAwaiter().GetResult();
-                Assert.AreEqual("欢迎 demo", client.Local<NotificationController>().ReadWelcome());
-                Assert.AreEqual("demo", api.GetProfileAsync(timeout.Token).GetAwaiter().GetResult());
-            }
-            finally
-            {
-                listener.Stop();
-            }
+            client.Account.LoginAsync("demo", "sample", timeout.Token).GetAwaiter().GetResult();
+            Assert.AreEqual("欢迎 demo", client.Welcome);
+            Assert.AreEqual("demo", client.Account.GetProfileAsync(timeout.Token).GetAwaiter().GetResult());
         }
     }
 }

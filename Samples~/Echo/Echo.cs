@@ -5,10 +5,10 @@ namespace VoyageForge.Rpc.Samples.Echo
 {
     public static class EchoDemo
     {
-        public static async Task<string> RunAsync(int port = 9000)
+        public static async Task<string> RunAsync(int port = 0)
         {
             using var server = EchoServer.Start(port);
-            using var client = await EchoClient.ConnectAsync(port);
+            using var client = await EchoClient.ConnectAsync(server.LocalEndpoint.Port);
             return await client.EchoAsync("Hello World");
         }
     }

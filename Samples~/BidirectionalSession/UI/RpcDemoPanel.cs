@@ -1,13 +1,12 @@
 using System;
 using System.Collections.Generic;
-using System.Net;
 using System.Threading;
+using System.Threading.Tasks;
 using VoyageForge.Rpc.Transport.Tcp;
-using VoyageForge.Rpc.Transport.Unity;
 using UnityEngine;
 using UnityEngine.UIElements;
 using VoyageForge.Rpc.Transport.Samples.BidirectionalSession.Client;
-using VoyageForge.Rpc.Transport.Samples.BidirectionalSession.Shared;
+using VoyageForge.Rpc.Transport.Samples.BidirectionalSession.Server;
 
 namespace VoyageForge.Rpc.Transport.Samples.BidirectionalSession
 {
@@ -16,14 +15,11 @@ namespace VoyageForge.Rpc.Transport.Samples.BidirectionalSession
     {
         private VisualElement root;
         private ClientSession client;
-        private Session server;
-        private TcpRpcClient<ClientSession> outgoing;
-        private TcpServer incoming;
+        private TcpServer server;
         private CancellationTokenSource request;
         private readonly Queue<string> entries = new Queue<string>();
-        private bool busy;
 
-        /// <summary>绑定界面按钮并取得场景中的网络生命周期组件。</summary>
+        /// <summary>绑定界面按钮。</summary>
         private void OnEnable()
         {
             root = GetComponent<UIDocument>().rootVisualElement;
@@ -47,148 +43,86 @@ namespace VoyageForge.Rpc.Transport.Samples.BidirectionalSession
             ReleaseSessions();
         }
 
-        /// <summary>启动本机服务端并连接其实际端口，分别接收两端的会话。</summary>
-        private void Connect()
+        private void Connect() => Run(async ct =>
         {
-            if (outgoing != null) return;
-            busy = true;
-            try
-            {
-                incoming = TcpRpcServerHost.Instance.CreateServer();
-
-                outgoing = new TcpRpcClient<ClientSession>(DemoNetworkManager.GameSessionKind);
-                incoming.Connected += OnServerConnected;
-                outgoing.Connected += OnClientConnected;
-                outgoing.Suspended += OnSuspended;
-                outgoing.Resumed += OnResumed;
-                outgoing.Disconnected += OnDisconnected;
-                incoming.Error += error => Log(error.Message);
-                outgoing.Error += ConnectionFailed;
-                var address = incoming.Start(new IPEndPoint(IPAddress.Loopback, 0));
-                Set("endpoint", address + " · TCP");
-                outgoing.Start(address, new ClientHello { DeviceId = SystemInfo.deviceUniqueIdentifier });
-            }
-            catch (Exception error)
-            {
-                ConnectionFailed(error);
-            }
-
+            server = SampleServer.Start(0);
             RefreshControls();
-        }
+            Set("endpoint", server.LocalEndpoint + " · TCP");
+            var connected = await SampleClient.ConnectAsync(server.LocalEndpoint.Port,
+                SystemInfo.deviceUniqueIdentifier, ct);
+            if (ct.IsCancellationRequested)
+            {
+                connected.Dispose();
+                ct.ThrowIfCancellationRequested();
+            }
 
-        private void OnServerConnected(Session session)
+            client = connected;
+            client.Suspended += OnSuspended;
+            client.Resumed += OnResumed;
+            client.Terminated += OnTerminated;
+            Log("已连接到" + client.Name);
+        });
+
+        private void Login() => Run(async ct =>
         {
-            server = session;
-            Ready();
-        }
+            string user = root.Q<TextField>("user").value;
+            string password = root.Q<TextField>("password").value;
+            await client.Account.LoginAsync(user, password, ct);
+            ct.ThrowIfCancellationRequested();
+            Set("notice", client.Welcome);
+            Set("identity", (string)server.Sessions[0].Blackboard["User"]);
+            Log("服务端已回调 WelcomeAsync，登录成功");
+        });
 
-        private void OnClientConnected(ClientSession session)
+        private void Profile() => Run(async ct =>
         {
-            client = session;
-            client.AutoReconnect = true;
-            Ready();
-        }
+            var user = await client.Account.GetProfileAsync(ct);
+            ct.ThrowIfCancellationRequested();
+            Set("result", user);
+            Log("服务端返回用户 " + user);
+        });
 
-        private void OnSuspended(ClientSession session)
+        private void Interrupt() => client?.Suspend();
+
+        private void OnSuspended()
         {
             Log("连接中断，正在恢复原会话");
             RefreshControls();
         }
 
-        private void OnResumed(ClientSession session)
+        private void OnResumed()
         {
             Log("已恢复原会话，可直接查询断线前的用户");
             RefreshControls();
         }
 
-        private void OnDisconnected(ClientSession session, string reason)
+        private void OnTerminated(string reason)
         {
             Disconnect();
             Log(reason);
         }
 
-        /// <summary>关闭当前 TCP 套接字，验证重新接入后仍可查询原黑板中的用户。</summary>
-        private void Interrupt() => client?.Suspend();
-
-        /// <summary>两端均完成绑定后才允许登录和查询。</summary>
-        private void Ready()
+        // 每次操作独占一个取消源。断开后旧请求的回调不能改动下一轮连接的界面。
+        private async void Run(Func<CancellationToken, Task> action)
         {
-            if (client == null || server == null) return;
-            Log("客户端 ↔ 服务端：已建立连接");
-            busy = false;
+            if (request != null) return;
+            using var run = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            request = run;
             RefreshControls();
-        }
-
-        /// <summary>释放连接资源并显示连接异常。</summary>
-        private void ConnectionFailed(Exception error)
-        {
-            Disconnect();
-            Log(error.Message);
-        }
-
-        /// <summary>进入请求状态，为当前操作设置独立的十秒超时。</summary>
-        private CancellationToken BeginRequest()
-        {
-            busy = true;
-            RefreshControls();
-            request = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-            return request.Token;
-        }
-
-        /// <summary>结束当前请求并恢复界面操作。</summary>
-        private void EndRequest()
-        {
-            request?.Dispose();
-            request = null;
-            busy = false;
-            RefreshControls();
-        }
-
-        /// <summary>显示 RPC 失败原因，允许再次操作。</summary>
-        private void Failed(Exception error)
-        {
-            EndRequest();
-            Log(error.Message);
-        }
-
-        /// <summary>向服务端登录，在主线程完成回调中显示双向调用结果。</summary>
-        private void Login()
-        {
-            var user = root.Q<TextField>("user").value;
-            var password = root.Q<TextField>("password").value;
-            try
-            {
-                var call = client.Remote<IAccountApi>().LoginAsync(user, password, BeginRequest());
-                outgoing.OnResult(call, () =>
-                {
-                    Set("notice", client.Local<NotificationController>().ReadWelcome());
-                    Set("identity", (string)server.Blackboard["User"]);
-                    Log("服务端 → 客户端：WelcomeAsync 回调完成，登录成功");
-                    EndRequest();
-                }, Failed);
-            }
+            try { await action(run.Token); }
             catch (Exception error)
             {
-                Failed(error);
+                if (request != run) return;
+                if (client == null) Disconnect();
+                Log(error is OperationCanceledException ? "请求超时" : error.Message);
             }
-        }
-
-        /// <summary>发起强类型查询，在完成回调中显示结果。</summary>
-        private void Profile()
-        {
-            try
+            finally
             {
-                var call = client.Remote<IAccountApi>().GetProfileAsync(BeginRequest());
-                outgoing.OnResult(call, user =>
+                if (request == run)
                 {
-                    Set("result", user);
-                    Log("服务端 → 客户端：返回用户 " + user);
-                    EndRequest();
-                }, Failed);
-            }
-            catch (Exception error)
-            {
-                Failed(error);
+                    request = null;
+                    RefreshControls();
+                }
             }
         }
 
@@ -207,24 +141,29 @@ namespace VoyageForge.Rpc.Transport.Samples.BidirectionalSession
         /// <summary>释放两端及其待派发回调，清理当前请求资源。</summary>
         private void ReleaseSessions()
         {
-            outgoing?.Dispose();
-            incoming?.Dispose();
-            outgoing = null;
-            incoming = null;
-            request?.Dispose();
+            var pending = request;
             request = null;
-            busy = false;
-            client = null;
+            pending?.Cancel();
+            if (client != null)
+            {
+                client.Suspended -= OnSuspended;
+                client.Resumed -= OnResumed;
+                client.Terminated -= OnTerminated;
+                client.Dispose();
+                client = null;
+            }
+            server?.Dispose();
             server = null;
         }
 
         /// <summary>按连接状态和请求状态设置按钮可用性。</summary>
         private void RefreshControls()
         {
+            bool busy = request != null;
             bool connected = client?.IsConnected == true;
             Set("status", client?.IsSuspended == true ? "重连中" : busy ? "处理中" : connected ? "已连接" : "未连接");
-            root.Q<Button>("connect").SetEnabled(outgoing == null && !busy);
-            root.Q<Button>("disconnect").SetEnabled(outgoing != null);
+            root.Q<Button>("connect").SetEnabled(server == null && !busy);
+            root.Q<Button>("disconnect").SetEnabled(server != null);
             foreach (var name in new[] { "login", "profile", "interrupt" })
                 root.Q<Button>(name).SetEnabled(!busy && connected);
         }

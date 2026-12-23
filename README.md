@@ -13,7 +13,7 @@ var result = await client.EchoAsync("Hello World");
 - **Unity** 在已配置 [MemoryPack](#memorypack-依赖) 的项目中，依次导入 Executor 和 Transport。在 Package Manager 的 Transport 样例中导入「三行跑通 Echo」，打开任意场景点击 Play。Console 会输出 `RPC Echo → Hello World`。示例只在编辑器播放时自动执行一次，结束后释放端口。移除导入的 Echo 样例即可关闭自动执行。
 - **.NET 10** 将 `Rpc.Executor` 和 `Rpc.Transport` 两个仓库放在同级目录。在 `Rpc.Transport` 下运行 `dotnet run --project DotNet~/Echo`，终端会输出 `Hello World`。如需换端口，可在命令末尾加 `-- 9001`。
 
-两个环境共用 [Echo.cs](Samples~/Echo/Echo.cs)。默认仅监听本机 `127.0.0.1`。握手成功后 `ConnectAsync` 才返回，下一行可以直接发出请求。服务端可传 `0` 让系统选端口，客户端改用 `server.LocalEndpoint.Port` 连接。
+两个环境共用 [Echo.cs](Samples~/Echo/Echo.cs)。示例自动选择空闲端口，方便同时运行多个实例。上面的三行代码演示显式使用 9000 端口。默认仅监听本机 `127.0.0.1`。握手成功后 `ConnectAsync` 才返回，下一行可以直接发出请求。服务端可传 `0` 让系统选端口，客户端改用 `server.LocalEndpoint.Port` 连接。
 
 ## 换成自己的业务
 
@@ -104,11 +104,15 @@ Unity 托管端点在宿主线程交付通知，独立端点在交付事件或�
 | 通过管理器 `CreateClient(...)` 或直接构造 `Tcp.RpcClient<T>` | 用 `new TcpRpcClient<T>(kind)` 创建独立客户端。调用者若需在自身禁用时立即断开，应在 `OnDisable` 中释放客户端。 |
 | `MySession.Create()` 或 `MySession.Create(socket)` | 使用 `new MySession()`。手动接管已有连接时，再调用 `session.Attach(socket)`。 |
 
-## 从示例开始
+## 按顺序体验三个示例
 
-通过 Package Manager 导入「多客户端聊天室」，打开 `Scenes/ChatRoom.unity`。在同一场景新增访客标签，通过独立 TCP 连接测试房间分页、加入和消息推送。[聊天室使用说明](Samples~/ChatRoom/README.md)
+| 示例 | 先运行 | 再观察 |
+|---|---|---|
+| [Echo](Samples~/Echo/Echo.cs) | 导入后点击 Play，或执行 `dotnet run --project DotNet~/Echo` | 从端口到第一次方法调用 |
+| [双向会话](Samples~/BidirectionalSession/README.md) | 打开 `BidirectionalRpcDemo.unity`，或执行 `dotnet run --project DotNet~/BidirectionalSession` | 自定义握手、服务端回调、模拟断线后查询用户 |
+| [多客户端聊天室](Samples~/ChatRoom/README.md) | 打开 `ChatRoom.unity`，或在 Unity 主线程调用 `await ChatRoomSample.RunAsync()` | 多个会话共用房间目录，同房间消息推送 |
 
-通过 Package Manager 导入「双向 Session 基础示例」，打开 `Scenes/BidirectionalRpcDemo.unity`。依次连接、登录、查询用户、断开连接，可以看到服务端黑板和客户端收到的欢迎回调。[示例代码和场景说明](Samples~/BidirectionalSession/README.md)
+原 Executor 的网络示例随双向会话一起导入，见 [DirectAttach](Samples~/BidirectionalSession/DirectAttach/README.md)。如已导入旧副本，请先备份自己的改动，再移除旧副本。
 
 ## Session 与 Controller
 
@@ -172,7 +176,7 @@ client.Start(address, new ClientHello { DeviceId = deviceId }, session =>
 继承非泛型 `Session` 的双方可使用 `server.RegisterSession<MySession>("game")` 与 `client.Start(address)` 完成基本握手。
 
 
-客户端的 `ClientSession : Session<ServerHello>` 会收到中控的介绍。自动恢复原实例时调用 `AcceptResumeHello`，可覆写它检查设备编号。恢复资格由服务端签发的凭据决定。直接 `Session.Attach` 用于已自行完成接入的连接，跳过上述握手钩子。[双向握手示例](Samples~/BidirectionalSession/DemoNetworkManager.cs)
+客户端的 `ClientSession : Session<ServerHello>` 会收到中控的介绍。自动恢复原实例时调用 `AcceptResumeHello`，可覆写它检查设备编号。恢复资格由服务端签发的凭据决定。直接 `Session.Attach` 用于已自行完成接入的连接，跳过上述握手钩子。[双向握手示例](Samples~/BidirectionalSession/Server/SampleServer.cs)
 
 ### 指定入站 RPC 的执行线程
 

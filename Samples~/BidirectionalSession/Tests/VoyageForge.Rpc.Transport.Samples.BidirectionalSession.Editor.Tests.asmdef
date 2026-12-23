@@ -2,6 +2,7 @@
   "name": "VoyageForge.Rpc.Transport.Samples.BidirectionalSession.Editor.Tests",
   "references": [
     "VoyageForge.Rpc.Transport.Samples.BidirectionalSession",
+    "VoyageForge.Rpc.Transport.Samples.DirectAttach",
     "VoyageForge.Rpc.Transport.Samples.BidirectionalSession.Client",
     "VoyageForge.Rpc.Transport.Samples.BidirectionalSession.Server",
     "VoyageForge.Rpc.Transport.Samples.BidirectionalSession.Shared",

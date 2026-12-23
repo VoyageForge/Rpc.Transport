@@ -7,7 +7,9 @@ namespace VoyageForge.Rpc.Transport.Samples.BidirectionalSession.Client
     [RpcControllerBinding(typeof(NotificationController))]
     public sealed partial class ClientSession : Session<ServerHello>
     {
-        public override string SessionKind => "game";
+        public override string SessionKind => ClientHello.Kind;
+        public IAccountApi Account => Remote<IAccountApi>();
+        public string Welcome => Local<NotificationController>().ReadWelcome();
 
         public string Name { get; private set; }
 

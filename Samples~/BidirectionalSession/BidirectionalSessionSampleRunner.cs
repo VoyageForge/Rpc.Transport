@@ -1,58 +1,43 @@
-using VoyageForge.Rpc.Transport.Samples.BidirectionalSession.Shared;
 using System;
-using System.Net;
 using System.Threading;
-using VoyageForge.Rpc.Transport.Samples.BidirectionalSession.Client;
-using VoyageForge.Rpc.Transport.Tcp;
-using VoyageForge.Rpc.Transport.Unity;
 using UnityEngine;
 
 namespace VoyageForge.Rpc.Transport.Samples.BidirectionalSession
 {
-    /// <summary>将双向 Session 示例挂到场景 GameObject 上即可运行，并在 Console 输出双方结果。</summary>
+    /// <summary>可选的一次性演示。在任意场景挂载这个组件即可输出登录结果。</summary>
     public sealed class BidirectionalSessionSampleRunner : MonoBehaviour
     {
-        private TcpServer server;
-        private ClientSession client;
-        private CancellationTokenSource timeout;
+        private CancellationTokenSource current;
 
-        /// <summary>创建监听端和连接端，在真实 TCP 会话上运行登录和查询示例。</summary>
         private async void OnEnable()
         {
-            var run = timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            using var run = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            current = run;
             try
             {
-                server = TcpRpcServerHost.Instance.CreateServer();
-
-                var session = client = new ClientSession();
-                server.Error += Debug.LogException;
-                var address = server.Start(new IPEndPoint(IPAddress.Loopback, 0));
-                var token = timeout.Token;
-                await session.ConnectAsync(address, new ClientHello { DeviceId = SystemInfo.deviceUniqueIdentifier }, token);
-                token.ThrowIfCancellationRequested();
-                foreach (var result in await SampleClient.RunAsync(session, token))
-                    Debug.Log("[BidirectionalSessionSample] " + result);
-                await session.CloseAsync();
+                var results = await BidirectionalSessionSample.RunAsync(run.Token);
+                if (current != run) return;
+                foreach (var result in results) Debug.Log("[BidirectionalSessionSample] " + result);
             }
-            catch (OperationCanceledException) { }
+            catch (OperationCanceledException)
+            {
+                if (current == run) Debug.LogWarning("双向会话示例超时。");
+            }
             catch (Exception error)
             {
-                if (timeout != run) return;
-                OnDisable();
-                Debug.LogException(error);
+                if (current == run) Debug.LogException(error);
+            }
+            finally
+            {
+                if (current == run) current = null;
             }
         }
 
-        /// <summary>移除网络端点及回调，释放本轮示例的超时资源。</summary>
         private void OnDisable()
         {
-            timeout?.Cancel();
-            client?.Dispose();
-            server?.Dispose();
-            client = null;
-            server = null;
-            timeout?.Dispose();
-            timeout = null;
+            var run = current;
+            current = null;
+            run?.Cancel();
         }
     }
 }

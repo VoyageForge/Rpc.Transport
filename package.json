@@ -15,12 +15,12 @@
     },
     {
       "displayName": "双向 Session 基础示例",
-      "description": "演示根命名空间 Session、生成的 Session 构造函数和 API Proxy，以及同一 TCP 连接上的双向 RPC。需要 Rpc.Executor。",
+      "description": "在本机登录、接收欢迎回调并模拟断线恢复。场景与 .NET 控制台共用连接入口。",
       "path": "Samples~/BidirectionalSession"
     },
     {
       "displayName": "多客户端聊天室",
-      "description": "在一个场景内用多个独立 TCP 客户端分页浏览、创建和加入房间，测试房间消息推送。",
+      "description": "先用两个客户端建房和推送消息，再在场景中用多个标签页观察房间隔离。",
       "path": "Samples~/ChatRoom"
     }
   ],

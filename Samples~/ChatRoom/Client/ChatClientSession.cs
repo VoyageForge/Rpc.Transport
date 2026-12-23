@@ -9,6 +9,7 @@ namespace VoyageForge.Rpc.Transport.Samples.ChatRoom
     {
         public const string Kind = "chat";
         public override string SessionKind => Kind;
+        public IChatRoomsApi Rooms => Remote<IChatRoomsApi>();
         public event Action<int, string, string> MessageReceived;
         internal void Deliver(int room, string sender, string text) => MessageReceived?.Invoke(room, sender, text);
     }

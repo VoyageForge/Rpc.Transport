@@ -32,6 +32,14 @@ namespace VoyageForge.Rpc.Transport.Samples.ChatRoom.Tests
         public IEnumerator Enter() { yield return new EnterPlayMode(); }
 
         [UnityTest]
+        public IEnumerator 无界面双客户端完成建房加入和推送()
+        {
+            var demo = ChatRoomSample.RunAsync();
+            yield return WaitFor(() => demo.IsCompleted, "客户端应在同一房间完成推送");
+            Assert.AreEqual("小雨说「周六见」", demo.GetAwaiter().GetResult());
+        }
+
+        [UnityTest]
         public IEnumerator 三个标签页通过独立连接分页建房并隔离房间消息()
         {
 

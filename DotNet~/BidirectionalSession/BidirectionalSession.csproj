@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <SampleDir>../../Samples~/BidirectionalSession</SampleDir>
+  </PropertyGroup>
+  <Import Project="../VoyageForge.Rpc.Transport.targets" />
+  <ItemGroup>
+    <Compile Include="Program.cs" />
+    <Compile Include="$(SampleDir)/BidirectionalSessionSample.cs" />
+    <Compile Include="$(SampleDir)/Shared/*.cs;$(SampleDir)/Client/*.cs;$(SampleDir)/Server/*.cs" />
+  </ItemGroup>
+</Project>

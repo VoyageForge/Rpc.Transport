@@ -1,30 +1,24 @@
-using System.Net;
-using System.Net.Sockets;
-using System.Threading.Tasks;
+using VoyageForge.Rpc.Transport.Samples.BidirectionalSession.Shared;
+using VoyageForge.Rpc.Transport.Tcp;
 
 namespace VoyageForge.Rpc.Transport.Samples.BidirectionalSession.Server
 {
     public static class SampleServer
     {
-        public static TcpListener Listen()
+        /// <summary>注册接收登录请求的会话。传入 0 时由系统选择本机空闲端口。</summary>
+        public static TcpServer Start(int port)
         {
-            var listener = new TcpListener(IPAddress.Loopback, 0);
-            listener.Start();
-            return listener;
-        }
-
-        public static async Task<ServerSession> AcceptAsync(TcpListener listener)
-        {
-            var socket = await listener.AcceptTcpClientAsync().ConfigureAwait(false);
+            var server = new TcpServer();
             try
             {
-                var session = new ServerSession();
-                session.Attach(socket);
-                return session;
+                server.RegisterSession<ServerSession, ServerHello>(
+                    ClientHello.Kind, new ServerHello { Name = "示例服务端" });
+                server.Start(port);
+                return server;
             }
             catch
             {
-                socket.Dispose();
+                server.Dispose();
                 throw;
             }
         }

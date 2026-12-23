@@ -1,35 +1,28 @@
 using System.Net;
-using System.Net.Sockets;
 using System.Threading;
 using System.Threading.Tasks;
 using VoyageForge.Rpc.Transport.Samples.BidirectionalSession.Shared;
+using VoyageForge.Rpc.Transport.Tcp;
 
 namespace VoyageForge.Rpc.Transport.Samples.BidirectionalSession.Client
 {
     public static class SampleClient
     {
-        public static async Task<ClientSession> ConnectAsync(IPEndPoint endpoint)
+        public static async Task<ClientSession> ConnectAsync(int port, string deviceId = "demo-device",
+            CancellationToken ct = default)
         {
-            var socket = new TcpClient(endpoint.AddressFamily);
+            var client = new ClientSession { AutoReconnect = true };
             try
             {
-                await socket.ConnectAsync(endpoint.Address, endpoint.Port).ConfigureAwait(false);
-                var session = new ClientSession();
-                session.Attach(socket);
-                return session;
+                var endpoint = new IPEndPoint(IPAddress.Loopback, port);
+                await client.ConnectAsync(endpoint, new ClientHello { DeviceId = deviceId }, ct).ConfigureAwait(false);
+                return client;
             }
-            catch { socket.Dispose(); throw; }
-        }
-
-        public static async Task<string[]> RunAsync(ClientSession session, CancellationToken ct)
-        {
-            // 两次出站请求由 Server/AccountController 处理。
-            await session.Remote<IAccountApi>().LoginAsync("demo", "sample", ct).ConfigureAwait(false);
-            string profile = await session.Remote<IAccountApi>().GetProfileAsync(ct).ConfigureAwait(false);
-
-            // 欢迎消息由服务端回调写入客户端黑板，这次读取只在本地执行。
-            string welcome = session.Local<NotificationController>().ReadWelcome();
-            return new[] { welcome, "当前用户：" + profile };
+            catch
+            {
+                client.Dispose();
+                throw;
+            }
         }
     }
 }

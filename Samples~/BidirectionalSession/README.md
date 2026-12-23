@@ -1,4 +1,18 @@
-# 客户端 / 服务端双向 RPC
+# 双向会话
+
+从 [BidirectionalSessionSample.cs](BidirectionalSessionSample.cs) 开始。服务端和客户端都在本机运行，登录过程中服务端会主动调用客户端。
+
+```csharp
+using var server = SampleServer.Start(0);
+using var client = await SampleClient.ConnectAsync(server.LocalEndpoint.Port);
+await client.Account.LoginAsync("demo", "sample", ct);
+string welcome = client.Welcome;
+string profile = await client.Account.GetProfileAsync(ct);
+```
+
+端口 `0` 表示让系统选一个空闲端口。也可以两端都填 `9000`。示例中的 `ct` 是调用方的 CancellationToken。
+
+## 在 Unity 中试一次
 
 Unity Package Manager → VoyageForge RPC Transport → Samples → 导入「双向 Session 基础示例」。打开 `Scenes/BidirectionalRpcDemo.unity`，进入 Play Mode。
 
@@ -8,22 +22,25 @@ Unity Package Manager → VoyageForge RPC Transport → Samples → 导入「双
 4. 登录后点击「模拟断线」，待恢复后再次查询，检查服务端仍返回原用户。
 5. 点击「断开」释放双方 Session。重新连接后可从空的会话状态再操作一次。
 
-若要自动运行同一示例，可在单独场景中添加 `DemoNetworkManager` 和 `BidirectionalSessionSampleRunner`，进入 Play Mode 后会在 Console 输出：
+如果只想看控制台结果，可以在任意场景挂载 `BidirectionalSessionSampleRunner`。面板和自动运行组件都使用同一对连接入口，无需手动配置网络管理器。
+
+## 在 .NET 10 中试一次
+
+把 Rpc.Executor 和 Rpc.Transport 并列检出后，在 Rpc.Transport 目录执行 `dotnet run --project DotNet~/BidirectionalSession`。Unity 和控制台共用同一份接口、Controller 和握手代码。
 
 ```text
-[BidirectionalSessionSample] 欢迎 demo
-[BidirectionalSessionSample] 当前用户：demo
+欢迎 demo
+当前用户：demo
 ```
 
-## 按调用顺序阅读
+## 沿着一次登录阅读
 
-1. **Shared/** 定义 Account 和 Notification 两份协议。两端引用同一份契约。
-2. 场景中的 **UI/RpcDemoPanel.cs** 通过 TcpRpcServerHost 创建服务端并独立构造 TcpRpcClient，分别调用 Start 监听和连接，在 Unity 主线程响应连接和断开事件。两端各自在自己的 Session 中注册本端 Controller。
-3. 客户端通过 `session.Remote<IAccountApi>().LoginAsync(...)` 发送登录请求。**Server/AccountController.cs** 检查固定示例账号 demo / sample，并将用户写入服务端这个 Session 的 Blackboard。
-4. LoginAsync 返回前，服务端通过同一连接调用 `Session.Remote<INotificationApi>().WelcomeAsync(...)`。**Client/NotificationController.cs** 将欢迎消息写入客户端自己的 Blackboard 并返回。
-5. 客户端收到登录响应，远程调用 GetProfileAsync。服务端从自己的 Blackboard 读取用户。最后客户端通过 `session.Local<NotificationController>().ReadWelcome()` 取出先前收到的通知。
+1. [SampleServer.Start](Server/SampleServer.cs) 注册 `ServerSession` 并开始监听。[SampleClient.ConnectAsync](Client/SampleClient.cs) 发送设备标识，返回的 `ClientSession` 已经收到服务端名称并启用自动恢复。
+2. [AccountController](Server/AccountController.cs) 校验示例账号，把用户名写入服务端会话的 Blackboard，再通过同一条连接调用客户端的 `WelcomeAsync`。
+3. [NotificationController](Client/NotificationController.cs) 把欢迎消息写入客户端会话。登录请求完成后，`client.Welcome` 读取本地消息，`client.Account.GetProfileAsync(ct)` 则查询服务端。
+4. [RpcDemoPanel](UI/RpcDemoPanel.cs) 只持有一个服务端和一个客户端会话。点击「模拟断线」后，双方校验介绍并接回原有会话，保留登录状态。
 
-Server 和 Client 各有独立 asmdef，分别生成自己的代理和 Controller 注册表。场景面板使用带事件的 TcpRpcClient 并显式开启自动恢复。自动运行组件直接 new ClientSession，通过 ConnectAsync 握手，调用结束后等待 CloseAsync 确认。独立入口 `await BidirectionalSessionSample.RunAsync(cancellationToken)` 直接接管一对本机 TCP socket，演示一次登录、反向通知和查询，结束后释放双方资源。
+如果应用已经持有连接好的 TCP Socket，可单独阅读 [DirectAttach](DirectAttach/README.md)。这部分沿用了原 Executor 的网络示例。
 
 ## 两个客户端持有同一重连凭据
 

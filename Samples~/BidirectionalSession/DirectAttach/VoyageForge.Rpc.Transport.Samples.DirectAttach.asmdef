@@ -1,0 +1,17 @@
+{
+  "name": "VoyageForge.Rpc.Transport.Samples.DirectAttach",
+  "rootNamespace": "VoyageForge.Rpc.Samples",
+  "references": [
+    "VoyageForge.Rpc.Executor",
+    "VoyageForge.Rpc.Transport"
+  ],
+  "includePlatforms": [],
+  "excludePlatforms": [],
+  "allowUnsafeCode": false,
+  "overrideReferences": false,
+  "precompiledReferences": [],
+  "autoReferenced": false,
+  "defineConstraints": [],
+  "versionDefines": [],
+  "noEngineReferences": true
+}
