@@ -18,6 +18,19 @@ namespace VoyageForge.Rpc.Transport.Tests
     public sealed class RpcUnityLinkerTests
     {
         [Test]
+        public void Player缺少派发器时拒绝手动轮询和后台调度()
+        {
+            var events = new RpcEventQueue();
+            var error = Assert.Throws<InvalidOperationException>(events.EnsureUnityDispatcher);
+            StringAssert.Contains("RpcUnityDispatcher", error.Message);
+            StringAssert.Contains("VoyageForge.Rpc.Transport.Unity.dll", error.Message);
+
+            // 后台调度能交付事件，但无法执行要求 Unity 主线程的 RPC。
+            events.UseAutomaticDispatch();
+            Assert.Throws<InvalidOperationException>(events.EnsureUnityDispatcher);
+        }
+
+        [Test]
         public void 仅引用通讯核心的Player仍会扫描Unity程序集的启动入口()
         {
             var dispatcher = typeof(RpcUnityDispatcher);
@@ -112,6 +125,7 @@ namespace VoyageForge.Rpc.Transport.Tests
             server.Connected += session => reply = session.Remote<IThreadProbeApi>().EchoAsync("device-");
             server.Error += error => failure = error;
             using var client = new TcpRpcClient<RoutingServerSession>("device");
+            Assert.DoesNotThrow(client.Events.EnsureUnityDispatcher);
             client.Connected += _ => connectedThread = Thread.CurrentThread.ManagedThreadId;
             client.Error += error => failure = error;
             client.Start(server.Start(new IPEndPoint(IPAddress.Loopback, 0)));

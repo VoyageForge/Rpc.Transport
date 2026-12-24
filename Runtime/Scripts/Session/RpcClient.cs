@@ -64,6 +64,10 @@ namespace VoyageForge.Rpc.Transport.Clients
             kind = sessionKind;
             createSession = create ?? throw new ArgumentNullException(nameof(create));
             RpcEventQueue.AttachHost?.Invoke(this, Events);
+#if UNITY_5_3_OR_NEWER && !UNITY_EDITOR
+            // Player 缺少派发器时，不能静默退回手动 Poll 或后台调度。
+            Events.EnsureUnityDispatcher();
+#endif
         }
 
         /// <summary>由具体传输创建物理连接、执行拨号并切换业务帧上限。</summary>

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.8.1
+
+- Unity Player 创建客户端时会检查主线程派发器。若启动注册尚未完成或 Unity 集成程序集被裁掉，构造函数会在拨号前抛出 `InvalidOperationException`，通过 `ConnectAsync()` 连接时可在 `await` 处捕获该异常。
+
 ## 0.8.0
 
 - 更新 Rpc.Executor 依赖至 0.7.0。TCP 帧格式沿用 v6。

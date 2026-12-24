@@ -24,6 +24,15 @@ namespace VoyageForge.Rpc.Transport
         internal CancellationToken RunToken => runLifetime.Token;
         internal long Generation { get; private set; }
 
+        internal void EnsureUnityDispatcher()
+        {
+            if (PostToHost == null || DispatchOnMainThread == null)
+                throw new InvalidOperationException(
+                    "Unity Player 创建 RPC 客户端失败，RpcUnityDispatcher 尚未接入。" +
+                    "请在 SubsystemRegistration 完成后创建客户端（如 Awake 或 Start），" +
+                    "并检查 Player 构建（含 IL2CPP）是否裁掉了 VoyageForge.Rpc.Transport.Unity.dll。");
+        }
+
         // 非 Unity 宿主按事件唤醒，无须创建常驻轮询线程。
         internal void UseAutomaticDispatch()
         {
