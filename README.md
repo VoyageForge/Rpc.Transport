@@ -17,7 +17,7 @@ var result = await client.EchoAsync("Hello World");
 
 ## 换成自己的业务
 
-在业务程序集里声明接口和实现。需要引用 `VoyageForge.Rpc.Transport` 和 `VoyageForge.Rpc.Executor`。Unity 中还需要加载 `VoyageForge.Rpc.Transport.Unity`，用于主线程调度和退出播放时清理。
+在业务程序集里声明接口和实现，引用 `VoyageForge.Rpc.Transport` 和 `VoyageForge.Rpc.Executor`。Unity 启动时，包内的 `VoyageForge.Rpc.Transport.Unity` 会自动注册主线程派发器。只使用 `TcpRpcClient` 的项目无需在场景里挂载组件，也无需为派发器配置 `link.xml`。
 
 ```csharp
 using System.Threading.Tasks;

@@ -8,6 +8,9 @@ using VoyageForge.Rpc.Transport.Tcp;
 using UnityEditor;
 #endif
 
+// 纯客户端可能只引用通讯核心。让 UnityLinker 扫描本程序集中的启动回调。
+[assembly: UnityEngine.Scripting.AlwaysLinkAssembly]
+
 namespace VoyageForge.Rpc.Transport.Unity
 {
     /// <summary>管理组件本次启用期间的 TCP 端点，在 Unity 主线程派发网络事件。</summary>
@@ -28,13 +31,13 @@ namespace VoyageForge.Rpc.Transport.Unity
         /// <summary>是否接收新回调；组件禁用或退出时置 false，防止关闭过程中再入队。</summary>
         private bool accepting;
 
-        /// <summary>场景中的具体管理器实例；派生组件在 Awake 中注册。</summary>
+        /// <summary>首次接入端点时创建的主线程派发器。</summary>
         private static RpcUnityDispatcher instance;
 
         /// <summary>应用是否正在退出；退出后拒绝创建端点，避免退出阶段再分配网络资源。</summary>
         private static bool quitting;
 
-        /// <summary>取得场景中的具体管理器。将派生组件挂到根 GameObject 上。</summary>
+        /// <summary>在播放期间按需创建，无需在场景或预制体中预先挂载。</summary>
         public static RpcUnityDispatcher Instance
         {
             get

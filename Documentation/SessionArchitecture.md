@@ -167,3 +167,4 @@ partial class UserController
 1. 用回环测试验证正常调用、反向调用和取消，再验证断线后的黑板与代理仍可使用。
 2. 覆盖“旧请求在新连接接管后才返回”，确认旧响应无法写入新连接、旧断开回调无法挂起已恢复的 Session；覆盖“退出播放时仍在等待握手或 RPC”，确认等待项结束、socket 释放、监听端口可立即复用。
 3. 分别验证 Console 加 Executor 可以运行本地命令，以及安装 Transport 后业务程序集可以一次编译生成代理、DTO 和入站分发。迁移前后同一契约的 MethodId 应一致。
+4. 验证 Unity 客户端的托管裁剪。在空项目中让业务程序集只引用 Transport 核心和 Executor，场景不挂 RPC 组件，不添加 `link.xml`。用 IL2CPP 和 High 裁剪级别构建 Player，检查 `ManagedStripped` 中包含 `VoyageForge.Rpc.Transport.Unity.dll`，启动清单中包含 `RpcUnityDispatcher.ResetQuitFlag`。运行时只轮询回环服务端，确认客户端在主线程收到 `Connected`，并能在主线程执行服务端发起的 `GetDeviceIdAsync` 并返回结果。

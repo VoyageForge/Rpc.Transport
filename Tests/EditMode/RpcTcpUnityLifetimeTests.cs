@@ -1,8 +1,10 @@
 using VoyageForge.Rpc.Transport.Tcp;
 using System;
 using System.Collections;
+using System.Linq;
 using System.Net;
 using System.Net.Sockets;
+using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
 using NUnit.Framework;
@@ -13,6 +15,22 @@ using VoyageForge.Rpc.Transport.Unity;
 
 namespace VoyageForge.Rpc.Transport.Tests
 {
+    public sealed class RpcUnityLinkerTests
+    {
+        [Test]
+        public void 仅引用通讯核心的Player仍会扫描Unity程序集的启动入口()
+        {
+            var dispatcher = typeof(RpcUnityDispatcher);
+            Assert.IsTrue(dispatcher.Assembly.IsDefined(typeof(UnityEngine.Scripting.AlwaysLinkAssemblyAttribute), false),
+                "没有场景引用时，UnityLinker 需要扫描派发器所在的程序集。");
+            var methods = dispatcher.GetMethods(BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public);
+            Assert.IsTrue(methods.Any(method =>
+                method.GetCustomAttribute<RuntimeInitializeOnLoadMethodAttribute>()?.loadType ==
+                RuntimeInitializeLoadType.SubsystemRegistration),
+                "Unity 必须在场景加载前注册 RPC 宿主。");
+        }
+    }
+
     public sealed class RpcTcpUnityLifetimeTests
     {
         private const string PortKey = "VoyageForge.Rpc.Tests.ExitPlayModePort";
@@ -79,6 +97,37 @@ namespace VoyageForge.Rpc.Transport.Tests
             RpcUnityDispatcher.Instance.gameObject.SetActive(false);
             Assert.IsTrue(session.Closed.IsCompleted);
             Assert.Throws<ObjectDisposedException>(client.Poll);
+        }
+
+        [UnityTest]
+        public IEnumerator 只轮询服务端时客户端仍在主线程交付连接和反向调用()
+        {
+            int main = Thread.CurrentThread.ManagedThreadId;
+            int connectedThread = 0;
+            Exception failure = null;
+            Task<string> reply = null;
+            // 对调现有测试契约的方向，让拨号端接收服务端发起的主线程请求。
+            using var server = new TcpServer();
+            server.RegisterSession<RoutingClientSession>("device");
+            server.Connected += session => reply = session.Remote<IThreadProbeApi>().EchoAsync("device-");
+            server.Error += error => failure = error;
+            using var client = new TcpRpcClient<RoutingServerSession>("device");
+            client.Connected += _ => connectedThread = Thread.CurrentThread.ManagedThreadId;
+            client.Error += error => failure = error;
+            client.Start(server.Start(new IPEndPoint(IPAddress.Loopback, 0)));
+
+            float deadline = Time.realtimeSinceStartup + 5;
+            while (failure == null && (connectedThread == 0 || reply?.IsCompleted != true)
+                   && Time.realtimeSinceStartup < deadline)
+            {
+                server.Poll();
+                yield return null;
+            }
+
+            Assert.IsNull(failure);
+            Assert.AreEqual(main, connectedThread, "客户端没有在主线程收到 Connected。");
+            Assert.IsTrue(reply?.IsCompleted == true, "客户端未应答服务端的反向调用。");
+            Assert.AreEqual("device-" + main, reply.GetAwaiter().GetResult());
         }
 
         /// <summary>通过回环 TCP 检查两级线程标记，并验证仅返回类型不一致时拒绝调用。</summary>
