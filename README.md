@@ -94,6 +94,12 @@ bool confirmed = await session.CloseAsync();
 
 Unity 托管端点在宿主线程交付通知，独立端点在交付事件或停止端点的线程执行回调。直接 `Attach` 在调用线程通知就绪；没有端点的会话关闭时使用构造时捕获的同步上下文，无上下文时应使用线程安全的清理逻辑。`await session.Closed` 可独立等待逻辑终态及原因，宿主可能稍后才交付终止回调。可恢复会话的 Blackboard 在逻辑终态时清空，需要在 `OnClosed` 释放的业务资源应由 Session 字段持有。
 
+## 从 0.7.0 升级到 0.8.0
+
+先将 Rpc.Executor 升级到 `0.7.0`，再将 Rpc.Transport 升级到 `0.8.0`。TCP 帧格式沿用 v6。
+
+如果代码直接引用了已移除的 `RpcPeer<TSession>`，服务端改用 `RpcServer`，客户端改用 `VoyageForge.Rpc.Transport.Clients.RpcClient<TSession>`。只需要释放端点时可用 `IDisposable`。场景宿主的 `Track` 只接收 `RpcServer`。
+
 ## 从 0.5.0 升级到 0.6.0
 
 三个 UPM 包统一使用 0.6.0。TCP 帧协议升至 v5，部署时同步更新监听端和拨号端。已导入到 Assets 的旧示例副本也需要迁移或重新导入。

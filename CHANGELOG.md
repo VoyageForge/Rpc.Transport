@@ -1,14 +1,14 @@
 # Changelog
 
-## 未发布
+## 0.8.0
 
+- 更新 Rpc.Executor 依赖至 0.7.0。TCP 帧格式沿用 v6。
+- **迁移** 移除公开基类 `RpcPeer<TSession>`。服务端改用 `RpcServer`，客户端改用 `RpcClient<TSession>`，仅需释放端点时可用 `IDisposable`。场景宿主的 `Track` 接受 `RpcServer`。
+- 由 `Session` 管理生命周期，`RpcClient<TSession>` 负责断线恢复。新增只读 `Session.State`，可区分首次拨号、在线、挂起、重连和关闭阶段。保留既有会话回调。
+- 新增 `Session.InboundRequested` 事件，匹配到入站方法后、调用 Controller 前触发，便于按会话记录操作。
+- 为单个 RPC 接口生成客户端和服务端入口，指定端口即可在本机启动、连接和调用。新增 .NET 10 工程和 Unity、.NET 共用的 Echo 示例，默认使用本机空闲端口。
+- 双向会话示例的 Unity 场景和 .NET 入口共用调度与握手逻辑，`DirectAttach` 目录收录原 Executor 的直接接管示例。聊天室增加双客户端调用示例。
 - 修复 Unity 客户端只引用通讯核心时，IL2CPP 构建可能裁掉主线程派发器，导致握手成功后收不到 `Connected` 和服务端反向调用的问题。
-- Echo 默认使用本机空闲端口。双向示例的场景和 .NET 入口共用自动调度与握手，聊天室增加双客户端调用示例。原 Executor 的直接接管示例迁入双向示例的 DirectAttach 目录。
-
-- 新增只读 `Session.State`，可区分首次拨号、在线、挂起、重连和关闭阶段。
-- 新增单接口客户端和服务端生成入口，以及 Unity 和 .NET 10 共用的 Echo 示例。只填端口即可在本机启动、握手和调用。
-- Session 自己管理生命周期，RpcClient 负责断线恢复，沿用 TCP v6 帧格式和既有会话回调。
-- 移除公开的 `RpcPeer<TSession>` 基类。引用该类型的代码请改用 `RpcServer` 或 `RpcClient<TSession>`，仅用于释放的引用可用 `IDisposable`。场景宿主的 `Track` 接受 `RpcServer`。
 
 ## 0.7.0
 
